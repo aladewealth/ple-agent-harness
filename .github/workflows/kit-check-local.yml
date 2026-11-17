@@ -1,0 +1,58 @@
+name: kit-check-local
+# Phase 1 plumbing check: runs the official PLE `kit check` against this harness
+# using a tiny open model served by Ollama on the runner (local runs only).
+on:
+  workflow_dispatch:
+    inputs:
+      ollama_model:
+        description: "Ollama model tag (must support tool calls)"
+        default: "qwen3:4b"
+jobs:
+  kit-check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: entry
+      - name: Clone official PLE repo
+        run: git clone --depth 1 https://github.com/google-research/ple.git ple
+      - uses: astral-sh/setup-uv@v5
+      - name: Install Harbor
+        run: uv tool install harbor==0.20.0 --with websockets
+      - name: Start Ollama
+        run: |
+          curl -fsSL https://ollama.com/install.sh | sh
+          sudo systemctl stop ollama || true
+          OLLAMA_HOST=0.0.0.0:11434 OLLAMA_CONTEXT_LENGTH=32768 OLLAMA_NUM_PARALLEL=2 OLLAMA_KEEP_ALIVE=-1 nohup ollama serve > ollama.log 2>&1 &
+          sleep 5
+          ollama pull "${{ inputs.ollama_model }}"
+          curl -s http://localhost:11434/v1/models
+      - name: Make local-model variant of the entry
+        run: |
+          rm -rf local-entry && cp -r entry local-entry && rm -rf local-entry/.git local-entry/.github
+          python3 - <<'PY'
+          import re, pathlib
+          p = pathlib.Path("local-entry/submission.yaml")
+          s = p.read_text()
+          s = re.sub(r"^model_api:.*$", "model_api: openai-compatible/${{ inputs.ollama_model }}\nmodel_base_url: https://llm.example.org/v1", s, flags=re.M)
+          p.write_text(s)
+          print(s)
+          PY
+          echo "MODEL_API_KEY=ollama-local-dummy-key-0000" > local.env
+      - name: kit check
+        working-directory: ple
+        run: |
+          uv run python -m kit check ../local-entry \
+            --env-file ../local.env \
+            --model-base-url http://localhost:11434/v1 2>&1 | tee ../kit-check.log
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kit-check-logs
+          path: |
+            kit-check.log
+            ollama.log
+            ~/.cache/plebench/**/*.log
+          if-no-files-found: ignore
