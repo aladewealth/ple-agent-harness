@@ -6,7 +6,7 @@ on:
     inputs:
       ollama_model:
         description: "Ollama model tag (must support tool calls)"
-        default: "qwen3:4b"
+        default: "qwen3:1.7b"
 jobs:
   kit-check:
     runs-on: ubuntu-latest
@@ -20,11 +20,13 @@ jobs:
       - uses: astral-sh/setup-uv@v5
       - name: Install Harbor
         run: uv tool install harbor==0.20.0 --with websockets
+      - name: Free disk and show memory
+        run: free -h && df -h /
       - name: Start Ollama
         run: |
           curl -fsSL https://ollama.com/install.sh | sh
           sudo systemctl stop ollama || true
-          OLLAMA_HOST=0.0.0.0:11434 OLLAMA_CONTEXT_LENGTH=32768 OLLAMA_NUM_PARALLEL=2 OLLAMA_KEEP_ALIVE=-1 nohup ollama serve > ollama.log 2>&1 &
+          OLLAMA_HOST=0.0.0.0:11434 OLLAMA_CONTEXT_LENGTH=16384 OLLAMA_NUM_PARALLEL=1 OLLAMA_KEEP_ALIVE=-1 nohup ollama serve > ollama.log 2>&1 &
           sleep 5
           ollama pull "${{ inputs.ollama_model }}"
           curl -s http://localhost:11434/v1/models
