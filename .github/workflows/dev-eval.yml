@@ -1,0 +1,48 @@
+name: dev-eval
+# Dev-set run of this harness on Google AI Studio (gemini/<model>), local runs only.
+# Needs repo secrets GEMINI_API_KEY and HF_TOKEN (gated PLE dataset).
+on:
+  workflow_dispatch:
+    inputs:
+      model:
+        description: "AI Studio model id"
+        default: "gemini-3.8-flash"
+      tasks:
+        description: "Comma-separated dev task ids"
+        default: "wind-diaphragm-shear"
+jobs:
+  eval:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    env:
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      HF_TOKEN: ${{ secrets.HF_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: entry
+      - name: Clone official PLE repo
+        run: git clone --depth 1 https://github.com/google-research/ple.git ple
+      - uses: astral-sh/setup-uv@v5
+      - name: Install Harbor
+        run: uv tool install harbor==0.20.0 --with websockets
+      - name: Make AI Studio variant of the entry
+        run: |
+          rm -rf dev-entry && cp -r entry dev-entry && rm -rf dev-entry/.git dev-entry/.github
+          sed -i -E "s#^model_api:.*#model_api: gemini/${{ inputs.model }}#" dev-entry/submission.yaml
+          grep model_api dev-entry/submission.yaml
+          printf 'GEMINI_API_KEY=%s\nHF_TOKEN=%s\n' "${GEMINI_API_KEY}" "${HF_TOKEN}" > dev.env
+      - name: Run dev tasks
+        working-directory: ple
+        run: |
+          uv run python eval/run.py ../dev-entry --env-file ../dev.env \
+            --tasks "${{ inputs.tasks }}" --out ../run 2>&1 | tee ../dev-eval.log
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dev-eval-${{ github.run_id }}
+          path: |
+            dev-eval.log
+            run/**
+          if-no-files-found: ignore
