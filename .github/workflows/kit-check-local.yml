@@ -65,9 +65,14 @@ jobs:
             [ $rc = 0 ] && [ $missing = 0 ] && break
             transient=0
             grep -A3 -E "^\[(FAIL|WARN)\]" ../kit-check.log | grep -qiE "HTTP (429|500|502|503|504)|high demand|UNAVAILABLE|overloaded" && transient=1
-            grep -qiE "Error code: (429|500|502|503|504)|high demand" ~/.cache/plebench/*/serve-*.log ~/.cache/plebench/*/serve.log 2>/dev/null && transient=1
+            # the harness reports model errors through the protocol log (smoke.json / mcp.json / relay logs)
+            logs=$(ls ~/.cache/plebench/*/{smoke,mcp,cancel}.json ~/.cache/plebench/*/relay*.log 2>/dev/null || true)
+            if [ -n "$logs" ] && grep -qiE "exceeded your current quota|quota exhausted" $logs; then
+              echo "::error::AI Studio quota for ${MODEL_ID} is exhausted (daily free tier); retrying cannot help"; break
+            fi
+            [ -n "$logs" ] && grep -qiE "Error code: (500|502|503|504)|high demand" $logs && transient=1
             if [ $transient = 0 ]; then break; fi
-            mkdir -p ../kit-try-$try && cp ~/.cache/plebench/*/serve*.log ../kit-try-$try/ 2>/dev/null || true
+            mkdir -p ../kit-try-$try && cp $logs ../kit-try-$try/ 2>/dev/null || true
             echo "transient model error on try $try; waiting before retrying"; sleep $((60 * try))
           done
           exit $rc
