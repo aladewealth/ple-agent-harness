@@ -1,517 +1,629 @@
-# Copyright 2026 Google LLC
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+"""ple-agent-harness: an engineering-rigor agent for PLE (serve protocol v1).
 
-"""Plan-work-verify harness running three specialized agent roles per task.
+Built on the official `custom-openai` reference loop (core.py, Apache-2.0,
+Google LLC), which supplies streaming, provider-field round-tripping, context
+compaction, output-limit recovery and MCP discovery. This file adds:
 
-1. The planner inspects the task's files and writes a plan describing each
-   deliverable, its path and format, and how to verify it.
-2. The worker executes the task using the plan; its answer becomes the final
-   message.
-3. The verifier starts with a fresh conversation containing only the task, the
-   plan, and the worker's summary. It inspects the deliverables and replies
-   `PASS` or lists specific gaps, which are sent back to the worker for up to
-   `MAX_FIX_ROUNDS` rounds while sufficient time remains.
+  1. Workspace inventory: before the first model call, pleutil.py is copied
+     into the task container and indexes every project document (PDF, DOCX,
+     XLSX, DXF, IFC, text), extracting searchable text and flagging superseded
+     or archived files. The index goes into the first prompt.
+  2. Task MCP servers: every server the task exposes is initialized, its tool
+     catalog listed (direct functions when small, mcp_find/mcp_call when
+     large), with session re-initialization on expiry.
+  3. Engineering tools: `python` (scripts run in the container with the
+     pleutil units library on the path), `search_docs`, `evidence` (a ledger of
+     every number's value, unit and source, kept outside the conversation),
+     `plan` (deliverable checklist, also kept outside the conversation) and
+     `check_deliverables` (format validation of the output files).
+  4. Control: a hard time budget well under the 6 h limit, an early-deliverable
+     checkpoint, Retry-After aware backoff on 429/5xx, and a graceful final
+     message on any failure.
+  5. Verification: when the agent says it is done, deterministic deliverable
+     checks plus an independent reviewer agent compare the files against the
+     task's stated deliverables; real defects go back to the agent for repair
+     (at most REVIEW_ROUNDS times, only while time allows).
 
-The planner and verifier receive only `bash` and `read_file` and are instructed
-not to modify any files.
+Environment (all optional): HARNESS_BUDGET_MIN (default 330), REVIEW_ROUNDS
+(default 2), plus core.py's MAX_OUTPUT_TOKENS, COMPACT_AT_TOKENS and
+REASONING_EFFORT.
 """
+
+from __future__ import annotations
 
 import asyncio
 import json
 import os
 import re
+import shlex
+import sys
+import time
+from typing import Any
 
 import openai
+
+import core
 import taskbridge
 
-MODEL = os.environ["MODEL_NAME"]
-# The model's highest reasoning level: max for Claude, GLM, GPT-6 and
-# DeepSeek-V4, high for the others (Gemini refuses max). REASONING_EFFORT
-# overrides it.
-MAX_EFFORT_MODELS = ("claude", "glm", "gpt-6", "deepseek-v4")
-EFFORT = os.environ.get("REASONING_EFFORT") or (
-    "max" if any(m in MODEL.lower() for m in MAX_EFFORT_MODELS) else "high"
-)
-# a fix round wraps up this long before the time limit, and a wrap-up call may
-# take as long
-WRAP_UP_SEC = 240
-WRAP_UP = {
-    "role": "user",
-    "content": "Time is up for this step. Stop and reply with your answer.",
-}
-RESULT_CHARS = 20_000  # a longer tool result loses its middle
-# Seconds between retries once the SDK's own quick retries are exhausted.
-RETRY_WAITS = (5, 15, 30, 60, 120)
-# How endpoints word a 400 saying the conversation no longer fits the context
-# window: Claude, OpenAI and vLLM, Gemini, xAI.
-CONTEXT_FULL = re.compile(
-    r"context.?(length|window)|prompt is too long|maximum prompt length"
-    r"|exceed[^.]{0,40}(token|context)",
-    re.I,
-)
-CUT_KEEP = 1000  # characters a tool result keeps once the context is full
-# times in a row an empty or cut-off reply gets a "continue" before the run
-# stops
-MAX_NUDGES = 3
-# lower it for a small context window
-MAX_OUTPUT_TOKENS = int(os.environ.get("MAX_OUTPUT_TOKENS", "32000"))
-# Claude caches a prompt prefix only when marked with cache_control. Each call
-# marks the system prompt and the latest message (using 2 of Claude's 4 cache
-# breakpoints) so each turn reads the prior conversation from cache. Other
-# providers cache automatically without markers.
-CACHE_MARK = "claude" in MODEL.lower()
-# the planner wraps up once it has used this share of the task's time
-PLAN_SHARE = 0.1
-# the worker wraps up when this share is left, to keep time for checking and
-# fixing
-CHECK_SHARE = 0.25
-# a check or a fix round starts only with this long to work before its own
-# wrap-up
-MIN_STEP_SEC = 120
-MAX_FIX_ROUNDS = 2
+MODEL = core.MODEL
+BUDGET_SEC = float(os.environ.get("HARNESS_BUDGET_MIN", "330")) * 60
+REVIEW_ROUNDS = int(os.environ.get("REVIEW_ROUNDS", "2"))
+# a review only runs on tasks at least this long, with at least this much left
+REVIEW_MIN_TASK_SEC = 1800
+REVIEW_MIN_LEFT_SEC = 1200
+REVIEW_MAX_STEPS = 40
+INVENTORY_MIN_TASK_SEC = 900  # skip the document index on smoke-sized tasks
+INDEX_CHARS = 24_000
+CHECKPOINT_STEP = 45  # nudge for a first complete deliverable by this step
+# Waits between failed model calls; a Retry-After header can lengthen one.
+core.RETRY_WAITS = (5, 15, 30, 60, 90, 120, 180, 240, 300)
+DAILY_QUOTA = re.compile(r"per.?day|PerDay|daily", re.I)
+HERE = os.path.dirname(os.path.abspath(__file__))
 
-# The evaluator sets OPENAI_BASE_URL and OPENAI_API_KEY for every model.
-# The SDK handles quick retries; recover() handles longer backoffs. Because
-# calls are non-streaming, a max-effort response can take over 15 minutes
-# before any bytes arrive, so the timeout matches the egress proxy's 30-minute
-# idle limit.
-client = openai.AsyncOpenAI(max_retries=5, timeout=1800)
+SYSTEM = """You are a senior licensed engineer (structural, civil, electrical and mechanical) delivering a real \
+project task in a Linux container. Your tools act inside it; bash starts in {workdir}. There is no internet access \
+and nothing can be installed. Graders check your deliverable files (and your final answer) against the task's \
+requirements and an expert's own analysis.{mcp}
 
-PLANNER = """You plan an engineering task that another engineer will carry out in a Linux container with no internet \
-access. Inspect the task's files with your tools (bash starts in {workdir}), but do not create or change any file. \
-Then reply with the plan: each deliverable with its exact path and format, what it must contain, the data and method \
-to use, and how to check it."""
+How to work:
+1. Orient. Read the task and every brief it points to (task.md, README, specs). The harness already indexed the \
+project files and extracted their text to {work}/text/ (use search_docs to grep it, read_file on the extracted .txt \
+for whole documents). Note which document governs each topic: prefer the latest issued revision; never use \
+superseded, archived, draft or other-project documents as a source, but do note conflicts between issued documents \
+and how you resolved them.
+2. Plan. Call `plan` with a checklist of every deliverable: exact path, format, and every required sheet, column, \
+section, layer, table or field, named exactly as the task names them. Update the plan as items are done.
+3. Deliver early. Write a first COMPLETE version of every deliverable (correct paths, names, formats, all required \
+parts present, best current values) before deep refinement, then improve it in place. Missing or unreadable files \
+score zero; an imperfect complete file earns partial credit.
+4. Compute, never guess. Do all arithmetic in code with the `python` tool (numpy/scipy/openpyxl when present; \
+`from pleutil import Q, u, cite` is always importable for unit-checked math, e.g. (Q(30,'psf')*Q(20,'ft')).to('plf')). \
+Keep inputs, intermediate results and outputs in one script per analysis under {work}/ so you can re-run it after a \
+correction. Convert units explicitly and check dimensions. Where a document publishes a worked or verification \
+example, reproduce it first and confirm your method matches before trusting it.
+5. Evidence. Record every governing input and key result with `evidence` (or cite() in python): value, unit, and \
+source document + clause/table/page/cell. Cite those sources in your deliverables. Never invent a document, clause, \
+value or standard; if something is truly not given, state the assumption and why it is conservative.
+6. Check like the reviewer will. Check results against code limits and acceptance criteria, sanity-check orders of \
+magnitude, and make every number agree across all files (schedules, drawings, calculations, narrative). Use \
+check_deliverables to confirm each file opens and has the required parts.
+7. Task applications: if the task exposes its own tools (email, documents, spreadsheets, CAD, trackers, work \
+orders), explore them early: they often hold required inputs, and actions the task asks for (send a reply, close a \
+case, open a work package, update a record) must actually be performed with those tools, then verified.
+8. Office and binary formats (docx, xlsx, pdf, dxf, ifc, zip) must be produced with code as real files of that \
+format. Use exactly the requested file names; when templates are given, start from them and keep their structure.
 
-WORKER = """You are an expert engineer working on a task in a Linux container with no internet access. Your tools \
-act inside it, and bash starts in {workdir}. A plan for the task follows it; use it, and correct it where the files \
-show it is wrong. Compute with code, not by hand. Write each deliverable exactly where and in the format the task \
-asks, then open it again to check it. When you are done, reply without calling a tool: a short summary of each \
-deliverable, where it is, and the key results."""
+Time: you have about {minutes} minutes in total; the time left is shown after tool results. Leave time to verify.
 
-VERIFIER = """You check an engineer's work on a task in a Linux container. You get the task, the plan, and the \
-engineer's summary of what was delivered. Open every deliverable with your tools (bash starts in {workdir}) and check \
-it against the task: the path, the format, every part the task asks for, and the key numbers, recomputed. Do not \
-create or change any file. If everything holds, reply with the single word PASS and nothing else. Otherwise reply \
-with a numbered list of the gaps, each specific enough to fix."""
+When the work is done, answer without calling a tool: a concise summary of each deliverable (path and what it \
+contains), the key results with units, the governing sources, assumptions, and any open issue. That answer is \
+graded with your files."""
 
+REVIEW_SYSTEM = """You are an independent checking engineer reviewing another engineer's deliverables before they \
+are issued. You work in the same Linux container (bash starts in {workdir}; extracted document text is in \
+{work}/text/; search_docs greps it). Do NOT modify any deliverable: only read, run checks, and recompute in {work}/ \
+scratch scripts.{mcp}
 
-def tool(name, description, **params):
-  """Builds an OpenAI function-tool definition dictionary.
+Check, in order of how much each defect would cost:
+1. Every required deliverable exists at the exact path, opens, and has every required part named exactly as the task \
+names it (files in archives, sheets, columns, sections, layers, tables, fields). Missing parts are the worst defect.
+2. Requirements of the task that were not addressed, or actions in the task's applications that were not performed.
+3. Wrong numbers: spot-check the key calculations independently in python (inputs from the governing documents, \
+units, code limits, acceptance criteria). Check numbers agree across files.
+4. Wrong or unsupported sources: superseded or other-project documents used, invented clauses or values.
+5. Presentation gaps the task explicitly asks for.
 
-  Args:
-    name: Tool function name.
-    description: Human-readable tool description.
-    **params: Parameter names mapped to their JSON Schema type strings.
+You have at most {steps} tool calls. Then answer without a tool call, in this format:
+VERDICT: PASS or FIX
+DEFECTS (most costly first; each with file, what is wrong, evidence, and the concrete fix):
+1. ...
+Report only real, verified defects, not style preferences. If there is nothing material, answer VERDICT: PASS."""
 
-  Returns:
-    An OpenAI function-tool specification dictionary.
-  """
-  return {
-      "type": "function",
-      "function": {
-          "name": name,
-          "description": description,
-          "parameters": {
-              "type": "object",
-              "properties": {k: {"type": v} for k, v in params.items()},
-              "required": list(params),
-          },
-      },
-  }
-
-
-TOOLS = [
-    tool(
-        "bash",
-        "Run a bash command (120 s limit) and return its exit code and output.",
-        command="string",
+TOOLS_EXTRA = [
+    core.tool(
+        "python",
+        "Run a Python 3 script in the task container (working directory: the"
+        " task workdir; `pleutil` with Q/u/cite is importable). The script is"
+        " saved under the harness work folder so it can be re-run. Returns"
+        " exit code and output.",
+        ["code"],
+        code={"type": "string", "description": "The full script."},
+        filename={
+            "type": "string",
+            "description": "Optional file name, e.g. wind_loads.py, to keep it.",
+        },
+        timeout_sec={"type": "integer", "description": "Default 300."},
     ),
-    tool("read_file", "Read a text file.", path="string"),
-    tool(
-        "write_file",
-        "Create or overwrite a file; parent folders are created.",
-        path="string",
-        content="string",
+    core.tool(
+        "search_docs",
+        "Regex search (case-insensitive) over the text extracted from every"
+        " project document; returns file, page and context for each hit.",
+        ["pattern"],
+        pattern={"type": "string"},
+        max_hits={"type": "integer"},
+    ),
+    core.tool(
+        "evidence",
+        "Record governing inputs and key results in the evidence ledger, which"
+        " survives context compaction and is shown to the reviewer. action=add"
+        " with entries, or action=list.",
+        ["action"],
+        action={"type": "string", "enum": ["add", "list"]},
+        entries={
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "quantity": {"type": "string"},
+                    "value": {"type": ["string", "number"]},
+                    "unit": {"type": "string"},
+                    "source": {
+                        "type": "string",
+                        "description": "document + clause/table/page/cell, or calc:<script>",
+                    },
+                    "note": {"type": "string"},
+                },
+                "required": ["quantity", "value", "unit", "source"],
+            },
+        },
+    ),
+    core.tool(
+        "plan",
+        "Set or update the deliverables checklist and work plan (markdown,"
+        " with [ ] / [x] items). Kept outside the conversation, so it survives"
+        " context compaction.",
+        ["checklist"],
+        checklist={"type": "string"},
+    ),
+    core.tool(
+        "check_deliverables",
+        "Validate output files: exists, non-empty, opens as its format; lists"
+        " zip members, workbook sheets and headers, PDF pages, DXF layers.",
+        ["paths"],
+        paths={"type": "array", "items": {"type": "string"}},
     ),
 ]
-READ_ONLY = TOOLS[:2]
+READ_ONLY_TOOLS = {"bash", "read_file", "python", "search_docs", "check_deliverables",
+                   "evidence", "mcp_find"}
 
 
-def clip(text):
-  """Truncates `text` in the middle if it exceeds `RESULT_CHARS` characters.
-
-  Args:
-    text: Tool output string to clip.
-
-  Returns:
-    The original string if within `RESULT_CHARS`, or a middle-truncated string.
-  """
-  if len(text) <= RESULT_CHARS:
-    return text
-  half = RESULT_CHARS // 2
-  return (
-      f"{text[:half]}\n[... {len(text) - RESULT_CHARS} characters cut"
-      f" ...]\n{text[-half:]}"
-  )
-
-
-def marked(messages):
-  """Returns the messages a model call sends.
-
-  For Claude, this is a copy whose system prompt and newest message carry
-  `cache_control`. The stored conversation stays as it is, so each turn marks
-  its own newest message.
-
-  Args:
-    messages: The conversation so far, in OpenAI chat format.
-
-  Returns:
-    `messages` itself for other models, or the marked copy for Claude.
-  """
-  if not CACHE_MARK:
-    return messages
-  out = list(messages)
-  for i in {0, len(out) - 1}:
-    m, content = out[i], out[i].get("content")
-    if isinstance(content, str) and content:
-      out[i] = {
-          **m,
-          "content": [{
-              "type": "text",
-              "text": content,
-              "cache_control": {"type": "ephemeral"},
-          }],
-      }
-    else:
-      out[i] = {**m, "cache_control": {"type": "ephemeral"}}
-  return out
-
-
-async def run_tool(session, fn):
-  """Executes a single tool call in the task container and returns its output.
-
-  Rewrites `fn["arguments"]` as canonical JSON (or `"{}"` if invalid) so the
-  conversation history remains valid for strict endpoints. Any tool failure is
-  returned as an error string for the model.
-
-  Args:
-    session: Active `taskbridge.Session` connected to the task container.
-    fn: Function-call dictionary containing `name` and `arguments`.
-
-  Returns:
-    The clipped tool output or error string to send back to the model.
-  """
-  name = fn["name"]
-  try:
-    args = json.loads(fn["arguments"] or "{}")
-    if not isinstance(args, dict):
-      raise TypeError("not a JSON object")
-    fn["arguments"] = json.dumps(args, allow_nan=False)
-  except (TypeError, ValueError) as exc:
-    fn["arguments"] = "{}"
-    return (
-        f"error: the arguments are not a JSON object ({exc}); send the call"
-        " again"
-    )
-  try:
-    if name == "bash":
-      result = await session.exec(args["command"])
-      return clip(f"exit code {result['exit_code']}\n{result['output']}")
-    if name == "read_file":
-      return clip(
-          (await session.read_file(args["path"])).decode("utf-8", "replace")
-      )
-    if name == "write_file":
-      return (
-          f"wrote {await session.write_file(args['path'], args['content'])}"
-          f" bytes to {args['path']}"
-      )
-    return f"error: there is no tool named {name}"
-  # ValueError: content with an unpaired surrogate
-  except (taskbridge.TaskError, KeyError, ValueError) as exc:
-    return f"error: {type(exc).__name__}: {exc}"
-
-
-async def recover(session, messages, exc, waits, until):
-  """Handles a failed model call and returns whether to retry.
-
-  On a 400 context-overflow error, shortens the oldest tool results. On a rate
-  limit, server error, or connection drop, sleeps for the next interval in
-  `RETRY_WAITS` (capped at the step's wrap-up deadline). Errors are logged
-  rather than added to the conversation.
-
-  Args:
-    session: Active `taskbridge.Session` for the task.
-    messages: The conversation, shortened in place when the context is full.
-    exc: The `openai.APIError` the call raised.
-    waits: Iterator over the remaining intervals in `RETRY_WAITS`.
-    until: Seconds before the time limit at which the step wraps up.
-
-  Returns:
-    `True` to retry the call, `False` to re-raise.
-  """
-  status = getattr(exc, "status_code", None)  # None: no HTTP answer
-  if status == 400 and CONTEXT_FULL.search(str(exc)):
-    return await shorten(session, messages)
-  wait = next(waits, None)
-  if wait is None or not (
-      status is None or status in (408, 409, 429) or status >= 500
-  ):
-    return False
-  left = session.time_left()
-  if left is not None and left > until:
-    wait = min(wait, left - until)
-  await session.log(
-      f"model call failed ({str(exc)[:200]}); again in {wait:.0f} s"
-  )
-  await asyncio.sleep(wait)
-  return True
-
-
-async def shorten(session, messages):
-  """Truncates the older half of long tool results to `CUT_KEEP` characters.
-
-  Repeated calls truncate progressively newer results. Claude's thinking blocks
-  are kept intact because each block's signature is self-contained and Claude
-  rejects tool loops if the latest assistant turn loses its thinking block.
-
-  Args:
-    session: Active `taskbridge.Session` for the task.
-    messages: The conversation, modified in place.
-
-  Returns:
-    Whether any tool result was truncated.
-  """
-  long = [
-      n
-      for n, m in enumerate(messages)
-      if m["role"] == "tool" and len(m["content"]) > 2 * CUT_KEEP
-  ]
-  if not long:
-    return False
-  cut = long[: max(1, len(long) // 2)]
-  for n in cut:
-    messages[n]["content"] = (
-        messages[n]["content"][:CUT_KEEP]
-        + "\n[... cut to save context; run the tool again if needed]"
-    )
-  await session.log(f"context full: cut {len(cut)} old tool results")
-  return True
-
-
-def conversation(system, session, prompt):
-  """Creates the initial `[system, user]` message list for a role.
-
-  Args:
-    system: System prompt template containing `{workdir}`.
-    session: Active `taskbridge.Session` providing `workdir`.
-    prompt: Initial user message content.
-
-  Returns:
-    A two-element list of OpenAI chat message dictionaries.
-  """
-  return [
-      {"role": "system", "content": system.format(workdir=session.workdir)},
-      {"role": "user", "content": prompt},
-  ]
-
-
-async def agent(session, messages, tools, until, final=False):
-  """Runs the tool-calling loop on `messages` until the model answers.
-
-  Prompts the model to wrap up immediately once fewer than `until` seconds
-  remain on the task clock. When `final` is `True`, updates
-  `session.final_message` with each non-empty response.
-
-  Args:
-    session: Active `taskbridge.Session` for the task.
-    messages: Mutable conversation history list.
-    tools: List of OpenAI tool definitions available to this role.
-    until: Remaining task time threshold (in seconds) at which this step wraps
-      up.
-    final: Whether to record responses in `session.final_message`.
-
-  Returns:
-    The final text response produced by this agent step.
-  """
-  # head: the start of an answer cut off at the output limit
-  nudges, head, waits = 0, "", iter(RETRY_WAITS)
-  while True:
-    left = session.time_left()  # None when the task has no time limit
-    wrap_up = left is not None and left < until
-    if wrap_up and messages[-1:] != [WRAP_UP]:  # asked once, also on a retry
-      messages.append(dict(WRAP_UP))
-    # A call still running when the wrap-up starts is stopped. The wrap-up call
-    # itself gets at most WRAP_UP_SEC and stops at the time limit; if it takes
-    # longer, the step returns head, its answer so far.
-    if left is None:
-      timeout = None
-    elif wrap_up:
-      timeout = min(WRAP_UP_SEC, left)
-    else:
-      timeout = left - until
-    try:
-      reply = await asyncio.wait_for(
-          client.chat.completions.create(
-              model=MODEL,
-              messages=marked(messages),
-              tools=tools,
-              tool_choice="none" if wrap_up else "auto",
-              reasoning_effort=EFFORT,
-              max_completion_tokens=MAX_OUTPUT_TOKENS,
-          ),
-          timeout,
-      )
-    except asyncio.TimeoutError:
-      if wrap_up:
-        return head
+def deliverable_hints(instruction: str, workdir: str) -> list[str]:
+  """Guesses deliverable paths from the instruction (hints, not rules)."""
+  base = workdir
+  m = re.search(r"working in `(/[^`]+)`", instruction)
+  if m:
+    base = m.group(1)
+  found: list[str] = []
+  for sentence in re.split(r"(?<=[.\n])\s", instruction):
+    if not re.search(r"\b(write|save|deliver|produce|create|output|submit)", sentence, re.I):
       continue
-    except openai.APIError as exc:
-      if await recover(session, messages, exc, waits, until):
+    for p in re.findall(r"`([^`\s]+)`", sentence):
+      if not re.search(r"\.[A-Za-z0-9]{1,5}$|/$", p) or p.startswith(("http", "-")):
         continue
-      raise
-    waits = iter(RETRY_WAITS)
-    if reply.usage:
-      details = getattr(reply.usage, "prompt_tokens_details", None)
-      await session.usage(
-          MODEL,
-          reply.usage.prompt_tokens,
-          reply.usage.completion_tokens,
-          getattr(details, "cached_tokens", 0) or 0,
-      )
-    message, cut = (
-        reply.choices[0].message,
-        reply.choices[0].finish_reason == "length",
-    )
-    text = head + (message.content or "")
-    if final and text:
-      session.final_message = text
-    # sent back as returned: Gemini refuses a tool call without its thought
-    # signature
-    turn = message.model_dump(exclude_none=True)
-    if wrap_up or not message.tool_calls:
-      turn.pop("tool_calls", None)  # calls made at the wrap-up are not run
-      if message.content:
-        # a fix round, or the request to go on after a cut-off reply, continues
-        # from this answer
-        messages.append(turn)
-      if wrap_up or (message.content and not cut) or nudges == MAX_NUDGES:
-        return text
-      nudges, head = nudges + 1, text
-      messages.append({
-          "role": "user",
-          "content": (
-              "Your reply was cut off; continue where it stopped."
-              if cut
-              else "Continue, and finish with your answer."
-          ),
-      })
-      continue
+      if not p.startswith("/"):
+        if "/" not in p and not re.search(r"output|deliver", sentence, re.I):
+          continue
+        p = base.rstrip("/") + "/" + p
+      if p not in found:
+        found.append(p)
+  return found[:20]
+
+
+class Server(core.MCPServer):
+  """An MCP server that re-initializes once when its session expires."""
+
+  async def call(self, name: str, arguments: dict[str, Any]) -> str:
+    try:
+      return await super().call(name, arguments)
+    except (taskbridge.TaskError, RuntimeError) as exc:
+      if not re.search(r"session|40[04]|expired|not initiali", str(exc), re.I):
+        raise
+      self.headers.pop("Mcp-Session-Id", None)
+      await self.initialize()
+      return await super().call(name, arguments)
+
+
+core.MCPServer = Server  # connect_mcp() builds servers through this name
+
+
+class Agent(core.Agent):
+  """core.Agent plus inventory, engineering tools, budget and review."""
+
+  def __init__(self, session: taskbridge.Session, work: str = "/tmp/ple_work",
+               system: str = SYSTEM, max_steps: int | None = None,
+               read_only: bool = False):
+    super().__init__(session)
+    self.tools = list(core.TOOLS) + list(TOOLS_EXTRA)
+    if read_only:
+      self.tools = [t for t in self.tools if t["function"]["name"] in READ_ONLY_TOOLS]
+    self.work = work
+    self.system = system
+    self.max_steps = max_steps
+    self.read_only = read_only
+    self.steps = 0
+    self.plan_text = ""
+    self.ledger_count = 0
+    self.scripts = 0
+    self.hints: list[str] = []
+    self.checkpointed = False
+    self.reviews = 0
+
+  # ---------------------------------------------------------------- setup --
+  async def setup(self) -> str:
+    """Copies pleutil.py into the container and indexes the documents."""
+    probe = await self.session.exec(
+        f"mkdir -p {self.work} 2>/dev/null && test -w {self.work} && echo {self.work}"
+        " || (mkdir -p \"$HOME/ple_work\" && echo \"$HOME/ple_work\");"
+        " command -v python3 >/dev/null && echo HAVE_PY", 30)
+    lines = (probe.get("output") or "").split()
+    if lines and lines[0].startswith("/"):
+      self.work = lines[0]
+    have_py = "HAVE_PY" in lines
+    await self.session.write_file(f"{self.work}/pleutil.py",
+                                  open(os.path.join(HERE, "pleutil.py"), "rb").read())
+    self.hints = deliverable_hints(self.session.instruction, self.session.workdir)
+    left = self.session.time_left()
+    roots = [self.session.workdir] + sorted({
+        m.rstrip("/") for m in re.findall(r"`(/(?:app|filesystem|workspace|data|project|home)[^`\s]*)`",
+                                          self.session.instruction)
+        if not re.search(r"\.[A-Za-z0-9]{1,5}$", m)})
+    roots = [r for i, r in enumerate(roots) if r not in roots[:i]][:6]
+    if not have_py:
+      out = await self.session.exec(
+          "find " + " ".join(shlex.quote(r) for r in roots)
+          + " -type f -not -path '*/.git/*' 2>/dev/null | head -400", 60)
+      return "Files (python3 is not available in this container):\n" + (out.get("output") or "")
+    if left is not None and self.session.limits.get("agent_timeout_sec", 0) < INVENTORY_MIN_TASK_SEC:
+      out = await self.session.exec(
+          "find " + " ".join(shlex.quote(r) for r in roots)
+          + " -maxdepth 3 -type f -not -path '*/.git/*' 2>/dev/null | head -100", 30)
+      return "Files:\n" + (out.get("output") or "(none)")
+    out = await self.session.exec(
+        f"cd {shlex.quote(self.work)} && PLE_WORK={shlex.quote(self.work)} timeout 400"
+        f" python3 pleutil.py inventory --budget 330 " + " ".join(shlex.quote(r) for r in roots),
+        420)
+    index = out.get("output") or ""
+    if out.get("timed_out") or not index.strip():
+      out = await self.session.exec(
+          "find " + " ".join(shlex.quote(r) for r in roots)
+          + " -type f -not -path '*/.git/*' 2>/dev/null | head -400", 60)
+      index = "(document extraction did not finish)\n" + (out.get("output") or "")
+    return core.clip(index, INDEX_CHARS)
+
+  def first_message(self, index: str) -> str:
+    parts = [self.session.instruction, "\n\n---\nHarness notes (not part of the task):"]
+    if self.hints:
+      parts.append("Deliverable paths named in the task (verify against the task text): "
+                   + ", ".join(self.hints))
+    parts.append(f"Harness work folder (scratch, not graded): {self.work}. "
+                 f"Extracted document text: {self.work}/text/. Index:\n{index}")
+    return "\n".join(parts)
+
+  # ----------------------------------------------------------------- loop --
+  async def run(self) -> str:
+    started = time.monotonic()
+    real = self.session.deadline
+    if self.session.deadline is not None:
+      self.session.deadline = min(self.session.deadline, started + BUDGET_SEC)
+    try:
+      mcp = await self.connect_mcp()
+      try:
+        index = await self.setup()
+      except (taskbridge.TaskError, OSError) as exc:
+        index = f"(inventory failed: {exc})"
+      return await self.loop(mcp, index)
+    finally:
+      if real is not None:
+        self.session.deadline = min(real, self.session.deadline or real)
+
+  async def loop(self, mcp: str, index: str, opening: str | None = None) -> str:
+    left = self.session.time_left()
+    self.finish_margin = (core.FINISH_MARGIN_SEC if left is None
+                          else min(core.FINISH_MARGIN_SEC, max(left, 0) / 4))
+    total = left
+    self.messages = [
+        {"role": "system", "content": self.system.format(
+            workdir=self.session.workdir, mcp=mcp, work=self.work,
+            minutes=int(left / 60) if left else "unlimited", steps=self.max_steps)},
+        {"role": "user", "content": opening or self.first_message(index)},
+    ]
     nudges, head = 0, ""
-    messages.append(turn)
-    for call in turn["tool_calls"]:
-      await session.log(
-          f"{call['function']['name']} {call['function']['arguments'][:200]}"
-      )
-      content = await run_tool(session, call["function"])
-      messages.append(
-          {"role": "tool", "tool_call_id": call["id"], "content": content}
-      )
+    while True:
+      left = self.session.time_left()
+      if left is not None and left < self.finish_margin:
+        return await self.finish("Time is almost up.")
+      if self.max_steps is not None and self.steps >= self.max_steps:
+        return await self.finish("You have used your tool budget.")
+      try:
+        reply = await self.complete(head=head)
+      except core.OutOfTime:
+        return await self.finish("Time is almost up, and the model is not answering.")
+      except core.CutOff:
+        return await self.finish("Time is almost up.")
+      arguments = [core.parse_arguments(c) for c in reply.calls.values()]
+      if reply.text or reply.calls:
+        self.messages.append(reply.message())
+      text = core.visible(head + reply.text)
+      if text and not self.read_only:
+        self.session.final_message = text
+      if not reply.calls:
+        if core.visible(reply.text) and reply.finish == "length":
+          nudges, head = 0, head + reply.text
+          self.messages.append({"role": "user", "content": (
+              f"Your reply was cut off at the {self.max_output}-token output limit. Continue where it"
+              " stopped, and put long content in files rather than in a reply.")})
+          continue
+        if core.visible(reply.text) or nudges >= 2:
+          answer = text or self.session.final_message
+          feedback = await self.review(answer, total)
+          if not feedback:
+            return answer
+          nudges, head = 0, ""
+          self.messages.append({"role": "user", "content": feedback})
+          continue
+        nudges += 1
+        self.messages.append({"role": "user", "content": (
+            "Continue the task; when it is done, answer with your summary of the deliverables.")})
+        continue
+      nudges, head = 0, ""
+      for call, args in zip(reply.calls.values(), arguments):
+        self.steps += 1
+        result = await self.run_tool(call["name"], args) if isinstance(args, dict) else args
+        if reply.finish == "length" and isinstance(args, str):
+          result += f" Your reply hit the {self.max_output}-token output limit; write large files in parts."
+        self.messages.append({"role": "tool", "tool_call_id": call["id"], "content": result})
+      left = self.session.time_left()
+      note = ""
+      if left is not None:
+        note += f"\n[{int(left // 60)} minutes left]"
+      note += await self.checkpoint(left, total)
+      self.messages[-1]["content"] += note
+      if self.prompt_tokens > self.compact_at():
+        await self.compact()
+
+  async def checkpoint(self, left: float | None, total: float | None) -> str:
+    """Once, past CHECKPOINT_STEP steps or 30% of the time: deliverables yet?"""
+    if self.read_only or self.checkpointed or not self.hints:
+      return ""
+    late = left is not None and total and left < 0.7 * total
+    if self.steps < CHECKPOINT_STEP and not late:
+      return ""
+    self.checkpointed = True
+    files = [h for h in self.hints if not h.endswith("/")]
+    if not files:
+      return ""
+    status = await self.check_deliverables(files)
+    if "MISSING" in status or "EMPTY" in status or "BROKEN" in status:
+      return ("\n[harness checkpoint] Not every deliverable exists yet:\n" + status
+              + "\nWrite a first COMPLETE version of each now (all required parts, best current"
+              " values), then keep refining in place.")
+    return ""
+
+  # --------------------------------------------------------------- review --
+  async def review(self, answer: str, total: float | None) -> str:
+    """Returns repair instructions for the agent, or "" to finish."""
+    if self.read_only or self.reviews >= REVIEW_ROUNDS:
+      return ""
+    left = self.session.time_left()
+    limit = self.session.limits.get("agent_timeout_sec") or 0
+    if left is None or limit < REVIEW_MIN_TASK_SEC or left < REVIEW_MIN_LEFT_SEC:
+      return ""
+    self.reviews += 1
+    files = [h for h in self.hints]
+    status = await self.check_deliverables(files) if files else "(no deliverable paths detected)"
+    ledger = await self.ledger_text(8000)
+    brief = (
+        "TASK (verbatim):\n" + self.session.instruction
+        + "\n\nDELIVERABLE FILE CHECK (harness):\n" + status
+        + "\n\nTHE ENGINEER'S PLAN:\n" + (self.plan_text or "(none recorded)")
+        + "\n\nEVIDENCE LEDGER:\n" + ledger
+        + "\n\nTHE ENGINEER'S FINAL SUMMARY:\n" + answer
+        + "\n\nReview the deliverables now.")
+    budget = min(1500.0, 0.35 * left)
+    reviewer = Agent(self.session, work=self.work, system=REVIEW_SYSTEM,
+                     max_steps=REVIEW_MAX_STEPS, read_only=True)
+    reviewer.mcp = self.mcp
+    if any(t["function"]["name"] == "mcp_call" for t in self.tools):
+      reviewer.tools.append(next(t for t in core.MCP_TOOLS if t["function"]["name"] == "mcp_find"))
+    mcp_desc = ("\n\nThe task's own tools exist (mcp_find shows them); do not call tools that change"
+                " records." if self.mcp else "")
+    saved, saved_final = self.session.deadline, self.session.final_message
+    self.session.deadline = time.monotonic() + budget
+    try:
+      verdict = await reviewer.loop(mcp_desc, "", opening=brief)
+    except (openai.OpenAIError, taskbridge.TaskError, asyncio.TimeoutError,
+            core.OutOfTime) as exc:
+      await self.session.log(f"review failed: {exc}"[:500])
+      verdict = ""
+    finally:
+      self.session.deadline = saved
+      # the reviewer's text must never become the graded final message
+      self.session.final_message = saved_final
+    if verdict and verdict == self.session.final_message:
+      verdict = ""  # the reviewer produced nothing of its own
+    await self.session.log(f"review {self.reviews}: {verdict[:1500]}")
+    must_fix = re.search(r"MISSING|EMPTY|BROKEN", status)
+    if not must_fix and (not verdict or re.search(r"VERDICT:\s*PASS", verdict, re.I)):
+      return ""
+    return (
+        "[harness] An independent checking engineer reviewed your deliverables."
+        + ("\nFile check:\n" + status if must_fix else "")
+        + "\nReviewer's findings:\n" + (verdict or "(no review)")
+        + "\n\nVerify each finding against the documents (the reviewer can be wrong), fix the real ones in"
+        " place, keep every deliverable complete and consistent, re-run check_deliverables, then answer"
+        " with your final summary.")
+
+  # ---------------------------------------------------------------- tools --
+  async def run_tool(self, name: str, args: dict[str, Any]) -> str:
+    if self.read_only and name not in READ_ONLY_TOOLS and name != "mcp_find":
+      return "error: the reviewer may not change files or records"
+    try:
+      if name == "python":
+        return core.clip(await self.python(**args))
+      if name == "search_docs":
+        return core.clip(await self.search_docs(**args))
+      if name == "evidence":
+        return core.clip(await self.evidence(**args))
+      if name == "plan":
+        self.plan_text = str(args.get("checklist", ""))[:20000]
+        return "plan saved"
+      if name == "check_deliverables":
+        paths = args.get("paths") or self.hints
+        return core.clip(await self.check_deliverables([str(p) for p in paths]))
+    except taskbridge.TaskError as exc:
+      return f"error: {exc}"
+    except (TypeError, ValueError, KeyError) as exc:
+      return f"error: {type(exc).__name__}: {exc}"
+    return await super().run_tool(name, args)
+
+  def cap(self, want: int) -> int:
+    cap = int(self.session.limits.get("exec_timeout_sec") or 600)
+    left = self.session.time_left()
     if left is not None:
-      messages[-1]["content"] += (
-          f"\n[{int((session.time_left() - until) // 60)} minutes left for this"
-          " step]"
-      )
+      cap = min(cap, max(1, int(left - self.finish_margin)))
+    return taskbridge.positive_int(want, 300, cap)
+
+  async def python(self, code: str, filename: str = "", timeout_sec: int = 300,
+                   **_: Any) -> str:
+    self.scripts += 1
+    fname = re.sub(r"[^A-Za-z0-9_.-]", "_", str(filename or _.get("name") or ""))[:80] or f"step_{self.scripts:03d}.py"
+    if not fname.endswith(".py"):
+      fname += ".py"
+    path = f"{self.work}/py/{fname}"
+    await self.session.write_file(path, code)
+    t = self.cap(timeout_sec)
+    result = await self.session.exec(
+        f"cd {shlex.quote(self.session.workdir)} && PLE_WORK={shlex.quote(self.work)}"
+        f" PYTHONPATH={shlex.quote(self.work)}${{PYTHONPATH:+:$PYTHONPATH}} MPLBACKEND=Agg"
+        f" python3 {shlex.quote(path)}", t)
+    note = " (timed out)" if result.get("timed_out") else ""
+    return f"[{path}] exit code {result['exit_code']}{note}\n{result['output'] or '(no output)'}"
+
+  async def search_docs(self, pattern: str, max_hits: int = 60) -> str:
+    result = await self.session.exec(
+        f"cd {shlex.quote(self.work)} && PLE_WORK={shlex.quote(self.work)} python3 pleutil.py search"
+        f" {shlex.quote(pattern)} {int(max_hits or 60)}", 120)
+    return result.get("output") or "(no output)"
+
+  async def evidence(self, action: str, entries: list[dict[str, Any]] | None = None) -> str:
+    if action == "list":
+      return await self.ledger_text(25000)
+    lines = []
+    for e in entries or []:
+      if not isinstance(e, dict):
+        continue
+      lines.append(json.dumps({k: e.get(k) for k in ("quantity", "value", "unit", "source", "note")},
+                              default=str, ensure_ascii=False))
+    if not lines:
+      return "error: no entries"
+    await self.session.write_file(f"{self.work}/ledger.jsonl", "\n".join(lines) + "\n", append=True)
+    self.ledger_count += len(lines)
+    missing = [json.loads(l)["quantity"] for l in lines if not json.loads(l).get("source")]
+    return (f"recorded {len(lines)} entries ({self.ledger_count} this session)"
+            + (f"; WARNING no source for: {missing}" if missing else ""))
+
+  async def ledger_text(self, limit: int) -> str:
+    try:
+      result = await self.session.exec(
+          f"cd {shlex.quote(self.work)} && PLE_WORK={shlex.quote(self.work)} python3 pleutil.py ledger", 60)
+      return core.clip(result.get("output") or "(empty)", limit)
+    except taskbridge.TaskError:
+      return "(ledger unavailable)"
+
+  async def check_deliverables(self, paths: list[str]) -> str:
+    if not paths:
+      return "no paths given"
+    result = await self.session.exec(
+        f"cd {shlex.quote(self.work)} && PLE_WORK={shlex.quote(self.work)} timeout 170 python3 pleutil.py"
+        " check " + " ".join(shlex.quote(p) for p in paths), 180)
+    return result.get("output") or "(no output)"
+
+  # --------------------------------------------------------- model calls --
+  async def complete(self, tool_choice: str = "auto", reserve: float | None = None,
+                     head: str | None = None) -> core.Reply:
+    """core.Agent.complete with Retry-After aware waits and quota detection."""
+    reserve = self.finish_margin if reserve is None else reserve
+    waits = iter(core.RETRY_WAITS)
+    while True:
+      retry_after = 0.0
+      try:
+        reply = await self.stream(self.messages, tool_choice, reserve, head)
+        if reply.finish is None:
+          raise core.StreamCut("the stream ended without a finish reason")
+        await self.record(reply)
+        return reply
+      except openai.APIStatusError as exc:
+        if exc.status_code == 400 and await self.remedy(str(exc)):
+          continue
+        if not (exc.status_code in (408, 409, 429) or exc.status_code >= 500):
+          raise
+        if exc.status_code == 429 and DAILY_QUOTA.search(str(exc)):
+          await self.session.log(f"model quota exhausted: {str(exc)[:300]}")
+          raise core.OutOfTime(str(exc)[:300]) from exc
+        retry_after = self.retry_after(exc)
+        failure: Exception = exc
+      except core.StreamBadRequest as exc:
+        if await self.remedy(str(exc)):
+          continue
+        raise
+      except (openai.APIError, core.StreamCut) as exc:
+        failure = exc
+      wait = next(waits, None)
+      if wait is None:
+        raise failure
+      wait = max(wait, min(retry_after, 600))
+      left = self.session.time_left()
+      if left is not None and left - wait < reserve:
+        await self.session.log(f"model call failed ({str(failure)[:300]}); no time left to wait {wait}s")
+        raise core.OutOfTime(str(failure)[:300]) from failure
+      await self.session.log(f"model call failed ({str(failure)[:300]}); again in {wait:.0f}s")
+      await asyncio.sleep(wait)
+
+  @staticmethod
+  def retry_after(exc: openai.APIStatusError) -> float:
+    try:
+      value = exc.response.headers.get("retry-after")
+      if value:
+        return float(value)
+    except (AttributeError, ValueError):
+      pass
+    m = re.search(r"retry(?:Delay| in)[\"':\s]*([\d.]+)\s*s", str(exc), re.I)
+    return float(m.group(1)) if m else 0.0
+
+  async def compact(self, force: bool = False) -> bool:
+    """core compaction, then re-attaches the plan and ledger to the notes."""
+    changed = await super().compact(force)
+    if len(self.messages) > 2 and self.messages[2].get("role") == "user":
+      content = self.messages[2].get("content")
+      if isinstance(content, str) and content.startswith("Your notes on the work so far") \
+          and "[harness-kept state]" not in content:
+        ledger = await self.ledger_text(10000)
+        self.messages[2]["content"] = (
+            content + "\n\n[harness-kept state]\nPLAN:\n" + (self.plan_text or "(none)")
+            + "\n\nEVIDENCE LEDGER:\n" + ledger
+            + (f"\n\nDeliverable paths: {', '.join(self.hints)}" if self.hints else ""))
+    return changed
 
 
-async def solve(session):
-  """Executes the planner, worker, and verifier loop for `session`.
-
-  Args:
-    session: Active `taskbridge.Session` for the task.
-
-  Returns:
-    The final summary message from the worker.
-  """
-  total = session.time_left()
-
-  def until(share):
-    """Computes the remaining seconds when `share` of total task time is left.
-
-    Args:
-      share: Fraction of total task time remaining (`0.0` to `1.0`).
-
-    Returns:
-      Remaining seconds threshold, or `0` if the task has no time limit.
-    """
-    return 0 if total is None else total * share
-
-  def time_for(wrap_up):
-    """Checks whether at least `MIN_STEP_SEC` remains before `wrap_up`.
-
-    Args:
-      wrap_up: Remaining seconds threshold at which the next step wraps up.
-
-    Returns:
-      `True` if there is no deadline or at least `MIN_STEP_SEC` before
-      `wrap_up`.
-    """
-    left = session.time_left()
-    return left is None or left - wrap_up >= MIN_STEP_SEC
-
-  task = session.instruction
-  plan = await agent(
-      session,
-      conversation(PLANNER, session, task),
-      READ_ONLY,
-      until(1 - PLAN_SHARE),
-  )
-  await session.log(f"plan: {plan[:1000]}")
-  work = conversation(WORKER, session, f"{task}\n\n## Plan\n{plan}")
-  summary = await agent(session, work, TOOLS, until(CHECK_SHARE), final=True)
-  for _ in range(MAX_FIX_ROUNDS):
-    if not time_for(until(CHECK_SHARE / 2)):
-      break
-    review = (
-        f"## Task\n{task}\n\n## Plan\n{plan}\n\n## The engineer's"
-        f" summary\n{summary}"
-    )
-    verdict = await agent(
-        session,
-        conversation(VERIFIER, session, review),
-        READ_ONLY,
-        until(CHECK_SHARE / 2),
-    )
-    await session.log(f"verifier: {verdict[:1000]}")
-    # PASS alone in any letter case (Markdown emphasis and a full stop aside),
-    # or an empty reply, names no gaps
-    if verdict.strip("*_. \r\n\t").upper() in ("", "PASS") or not time_for(
-        WRAP_UP_SEC
-    ):
-      break
-    work.append({
-        "role": "user",
-        "content": (
-            "A reviewer checked your files and found these"
-            f" gaps:\n{verdict}\n\nFix them, then reply with your updated"
-            " summary."
-        ),
-    })
-    summary = (
-        await agent(session, work, TOOLS, WRAP_UP_SEC, final=True) or summary
-    )
-  return summary or session.final_message
+async def solve(session: taskbridge.Session) -> str:
+  print(f"task: workdir {session.workdir}, model {MODEL}, {len(session.mcp_servers)} MCP server(s)",
+        file=sys.stderr)
+  agent = Agent(session)
+  try:
+    return await agent.run()
+  except taskbridge.Cancelled:
+    raise
+  except Exception as exc:  # pylint: disable=broad-except
+    # Never leave without a final message: graders read it with the files.
+    print(f"harness error: {type(exc).__name__}: {exc}", file=sys.stderr)
+    status = ""
+    try:
+      if agent.hints:
+        status = await agent.check_deliverables(agent.hints)
+    except Exception:  # pylint: disable=broad-except
+      pass
+    return (session.final_message or "The harness stopped early.") + (
+        "\n\nDeliverables on disk:\n" + status if status else "")
 
 
 if __name__ == "__main__":

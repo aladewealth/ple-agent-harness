@@ -1,6 +1,13 @@
 name: dev-eval
 # Dev-set run of this harness on Google AI Studio (gemini/<model>), local runs only.
 # Needs repo secrets GEMINI_API_KEY and HF_TOKEN (gated PLE dataset).
+#
+# GitHub's runner has 2 CPUs and ~7 GB, while most PLE tasks ask for 4 CPUs and
+# 8 GB, which Docker refuses. This workflow downloads the dev tasks itself and
+# rewrites every `cpus` to 2 and `memory_mb` to 4096 in task.toml (dev only:
+# this changes the task digests, so these runs are for our own measurement and
+# never for the artifacts we submit). Timed checks may score lower than on the
+# leaderboard's bigger machines.
 on:
   workflow_dispatch:
     inputs:
@@ -10,14 +17,31 @@ on:
       tasks:
         description: "Comma-separated dev task ids"
         default: "wind-diaphragm-shear"
+      budget_min:
+        description: "HARNESS_BUDGET_MIN for the harness (minutes per task)"
+        default: "150"
 jobs:
   eval:
     runs-on: ubuntu-latest
-    timeout-minutes: 360
+    timeout-minutes: 350
     env:
       GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
       HF_TOKEN: ${{ secrets.HF_TOKEN }}
+      TASKS: ${{ inputs.tasks }}
+      MODEL_ID: ${{ inputs.model }}
+      BUDGET_MIN: ${{ inputs.budget_min }}
     steps:
+      - name: Free runner disk (MCP world images are ~17 GB)
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/share/swift \
+            /usr/local/share/powershell /usr/local/share/chromium /usr/local/lib/node_modules \
+            /opt/microsoft /opt/google /usr/lib/jvm "$AGENT_TOOLSDIRECTORY" || true
+          sudo docker image prune --all --force >/dev/null || true
+          sudo swapoff -a || true; sudo rm -f /mnt/swapfile /swapfile || true
+          sudo fallocate -l 6G /mnt/swapfile && sudo chmod 600 /mnt/swapfile && sudo mkswap /mnt/swapfile >/dev/null && sudo swapon /mnt/swapfile || true
+          df -h / /mnt; free -h; nproc
       - uses: actions/checkout@v4
         with:
           path: entry
@@ -26,17 +50,54 @@ jobs:
       - uses: astral-sh/setup-uv@v5
       - name: Install Harbor
         run: uv tool install harbor==0.20.0 --with websockets
+      - name: Download dev tasks and fit them to a 2-CPU runner
+        working-directory: ple
+        run: |
+          uv run python - <<'PY'
+          import os, re, pathlib, yaml
+          from huggingface_hub import HfApi, snapshot_download
+          repo = yaml.safe_load(open("eval/dev_set.yaml"))["tasks_repo"]
+          ids = [t.strip() for t in os.environ["TASKS"].split(",") if t.strip()]
+          rev = HfApi().dataset_info(repo, token=os.environ["HF_TOKEN"]).sha
+          print("dataset", repo, "commit", rev[:12], "tasks", ids)
+          dest = pathlib.Path("../devtasks").resolve()
+          snapshot_download(repo_id=repo, repo_type="dataset", revision=rev, local_dir=dest,
+                            token=os.environ["HF_TOKEN"], allow_patterns=[f"tasks/{t}/**" for t in ids])
+          for t in ids:
+              p = dest / "tasks" / t / "task.toml"
+              s = p.read_text()
+              s = re.sub(r"(?m)^(\s*)cpus\s*=\s*[0-9.]+", lambda m: f"{m.group(1)}cpus = 2", s)
+              s = re.sub(r"(?m)^(\s*)memory_mb\s*=\s*[0-9.]+", lambda m: f"{m.group(1)}memory_mb = 4096", s)
+              p.write_text(s)
+              print(f"--- {t}/task.toml (dev-only resources)"); print(s)
+          PY
+          rm -rf ../devtasks/.cache
       - name: Make AI Studio variant of the entry
         run: |
           rm -rf dev-entry && cp -r entry dev-entry && rm -rf dev-entry/.git dev-entry/.github
-          sed -i -E "s#^model_api:.*#model_api: gemini/${{ inputs.model }}#" dev-entry/submission.yaml
-          grep model_api dev-entry/submission.yaml
+          python3 - <<'PY'
+          import os, re, pathlib
+          p = pathlib.Path("dev-entry/submission.yaml")
+          s = p.read_text()
+          s = re.sub(r"(?m)^model_api:.*$", f"model_api: gemini/{os.environ['MODEL_ID']}", s)
+          s = re.sub(r"(?ms)^env:.*\Z", "", s).rstrip() + "\n"
+          s += f'env:\n  HARNESS_BUDGET_MIN: "{int(float(os.environ["BUDGET_MIN"]))}"\n'
+          p.write_text(s)
+          print(s)
+          PY
           printf 'GEMINI_API_KEY=%s\nHF_TOKEN=%s\n' "${GEMINI_API_KEY}" "${HF_TOKEN}" > dev.env
       - name: Run dev tasks
         working-directory: ple
         run: |
+          set -o pipefail
           uv run python eval/run.py ../dev-entry --env-file ../dev.env \
-            --tasks "${{ inputs.tasks }}" --out ../run 2>&1 | tee ../dev-eval.log
+            --tasks "${TASKS}" --tasks-dir ../devtasks/tasks --trials 1 --no-export \
+            --out ../run 2>&1 | tee ../dev-eval.log
+      - name: Score
+        if: always()
+        run: |
+          grep -E "score|over [0-9]+ task|^[a-z0-9-]+ +[0-9.]+ " dev-eval.log || true
+          df -h /
       - name: Upload results
         if: always()
         uses: actions/upload-artifact@v4
