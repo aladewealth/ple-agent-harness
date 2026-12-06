@@ -97,6 +97,9 @@ jobs:
         if: always()
         run: |
           grep -E "score|over [0-9]+ task|^[a-z0-9-]+ +[0-9.]+ " dev-eval.log || true
+          # per-task metrics the harness logs (no task content): score-vs-cost and failure analysis
+          grep -rhoa "RUN_RECORD {.*}" run/ 2>/dev/null | sed 's/^RUN_RECORD //' > run-records.jsonl || true
+          wc -l run-records.jsonl; cat run-records.jsonl | cut -c1-600
           df -h /
       - name: Upload results
         if: always()
@@ -105,5 +108,6 @@ jobs:
           name: dev-eval-${{ github.run_id }}
           path: |
             dev-eval.log
+            run-records.jsonl
             run/**
           if-no-files-found: ignore

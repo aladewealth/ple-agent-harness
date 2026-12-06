@@ -12,7 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Tool-calling harness for any OpenAI-compatible model endpoint.
+"""Model client and base tool loop (official `custom-openai` reference, unchanged).
+
+In this harness: imported by harness.py as the model adapter and base agent
+loop (streaming, retries, compaction, output-limit recovery, MCP discovery).
+harness.py subclasses Agent and MCPServer; this file keeps Google's code as is.
+
+Original description: Tool-calling harness for any OpenAI-compatible model endpoint.
 
 Connects to `MODEL_BASE_URL` using `MODEL_API_KEY` and `MODEL_NAME`. The model
 works in the task container through four built-in tools (`bash`, `read_file`,

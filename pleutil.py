@@ -9,6 +9,12 @@ by the harness as a CLI:
   python3 pleutil.py check <path> [<path> ...]       validate deliverable files
   python3 pleutil.py ledger                          print the evidence ledger
 
+Outputs in PLE_WORK: manifest.json (one record per file: path, ext, size,
+mtime, revision/date clues, extraction status, stale flag), INDEX.md, text/
+(extracted text), evidence.jsonl (the evidence ledger, spec schema: claim,
+source, location, value, units, revision, status, notes) and checks.json
+(machine-readable deliverable checks: name, status, path, detail).
+
 Everything it writes goes under its own folder (PLE_WORK, default the folder
 holding this file), never into the task's deliverable paths.
 """
@@ -25,7 +31,11 @@ import zipfile
 
 WORK = os.environ.get("PLE_WORK") or os.path.dirname(os.path.abspath(__file__))
 TEXT = os.path.join(WORK, "text")
-LEDGER = os.path.join(WORK, "ledger.jsonl")
+LEDGER = os.path.join(WORK, "evidence.jsonl")
+MANIFEST = os.path.join(WORK, "manifest.json")
+CHECKS = os.path.join(WORK, "checks.json")
+EVIDENCE_FIELDS = ("claim", "source", "location", "value", "units", "revision", "status", "notes")
+EVIDENCE_STATUS = ("verified", "conflicting", "uncertain")
 
 # ---------------------------------------------------------------- units ----
 # Dimensions: (length m, mass kg, time s, current A, temperature K, money USD)
@@ -290,15 +300,34 @@ def u(text: str) -> Q:
 
 
 # --------------------------------------------------------------- ledger ----
-def cite(quantity: str, value, unit: str, source: str, note: str = "") -> None:
-  """Records one input or result in the evidence ledger (ledger.jsonl).
+def evidence_record(entry: dict) -> dict:
+  """Normalizes one evidence entry to the spec schema (older keys accepted)."""
+  e = dict(entry)
+  alias = {"quantity": "claim", "unit": "units", "note": "notes", "source_path": "source",
+           "page_or_range": "location", "page": "location"}
+  for old, new in alias.items():
+    if old in e and not e.get(new):
+      e[new] = e.pop(old)
+  rec = {k: e.get(k, "") for k in EVIDENCE_FIELDS}
+  rec["status"] = rec["status"] if rec["status"] in EVIDENCE_STATUS else "verified" if rec["source"] else "uncertain"
+  for k in ("confidence", "used_in"):
+    if e.get(k) not in (None, ""):
+      rec[k] = e[k]
+  return rec
 
-  source: document + clause/table/page/cell it came from, or 'calc:<script>'.
+
+def cite(claim: str, value, units: str, source: str, location: str = "", revision: str = "",
+         status: str = "verified", notes: str = "", **extra) -> None:
+  """Records one input or result in the evidence ledger (evidence.jsonl).
+
+  source: the document path (or 'calc:<script>'); location: page / sheet!cell /
+  clause / layer; status: verified | conflicting | uncertain.
   """
   os.makedirs(WORK, exist_ok=True)
+  rec = evidence_record(dict(extra, claim=claim, value=value, units=units, source=source,
+                             location=location, revision=revision, status=status, notes=notes))
   with open(LEDGER, "a", encoding="utf-8") as f:
-    f.write(json.dumps({"quantity": quantity, "value": value, "unit": unit,
-                        "source": source, "note": note}, default=str) + "\n")
+    f.write(json.dumps(rec, default=str) + "\n")
 
 
 def ledger_text(limit: int = 20000) -> str:
@@ -307,11 +336,14 @@ def ledger_text(limit: int = 20000) -> str:
   rows = []
   for line in open(LEDGER, encoding="utf-8", errors="replace"):
     try:
-      r = json.loads(line)
+      r = evidence_record(json.loads(line))
     except ValueError:
       continue
-    rows.append(f"- {r.get('quantity')}: {r.get('value')} {r.get('unit')}"
-                f"  [{r.get('source')}]" + (f" {r['note']}" if r.get("note") else ""))
+    where = r["source"] + (f" @ {r['location']}" if r["location"] else "") + (
+        f" rev {r['revision']}" if r["revision"] else "")
+    rows.append(f"- {r['claim']}: {r['value']} {r['units']}  [{where}]"
+                + (f" ({r['status']})" if r["status"] != "verified" else "")
+                + (f" {r['notes']}" if r["notes"] else ""))
   text = "\n".join(rows)
   return text if len(text) <= limit else text[-limit:]
 
@@ -319,6 +351,21 @@ def ledger_text(limit: int = 20000) -> str:
 # ------------------------------------------------------------ inventory ----
 SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv", "proc", "sys"}
 STALE = re.compile(r"supersed|archive|obsolete|\bold\b|void|draft|_rev0|rev[ _-]?a\b", re.I)
+REV = re.compile(r"(?:^|(?<=[^A-Za-z]))rev(?:ision)?[ _.-]?([A-Z]?\d{1,2}[A-Z]?|[A-Z])(?![A-Za-z0-9])", re.I)
+DATE = re.compile(r"(20\d\d)[-_.]?([01]\d)[-_.]?([0-3]\d)")
+
+
+def revision_clues(path: str) -> dict:
+  """Revision/date clues from a file name (clues only, never source of truth)."""
+  name = os.path.basename(path)
+  m, d = REV.search(name), DATE.search(name)
+  stem = os.path.splitext(name)[0]
+  stem = DATE.sub("", REV.sub("", stem))
+  stem = re.sub(r"[\s_.-]+", " ", stem).strip().lower()
+  return {"revision": m.group(1).upper() if m else "", "date": "-".join(d.groups()) if d else "",
+          "stem": stem}
+
+
 TEXT_EXT = {".txt", ".md", ".csv", ".json", ".yaml", ".yml", ".xml", ".py",
             ".html", ".htm", ".tsv", ".ini", ".cfg", ".toml", ".log", ".sql"}
 
@@ -461,7 +508,7 @@ def inventory(roots: list[str], max_files: int = 4000, budget: float = 1e9) -> s
   import time
   stop = time.monotonic() + budget
   os.makedirs(TEXT, exist_ok=True)
-  rows, seen, n = [], set(), 0
+  rows, seen, n, manifest = [], set(), 0, []
   for root in roots:
     if not os.path.exists(root):
       continue
@@ -477,21 +524,46 @@ def inventory(roots: list[str], max_files: int = 4000, budget: float = 1e9) -> s
         if n > max_files:
           continue
         size = os.path.getsize(path)
-        text = extract(path) if size < 80_000_000 and time.monotonic() < stop else ""
+        status = "skipped"
+        text = ""
+        if size < 80_000_000 and time.monotonic() < stop:
+          text = extract(path)
+          status = ("failed" if text.startswith("(extraction failed") else
+                    "extracted" if text.strip() else "no-text")
         words = len(text.split())
         note = ""
-        if text:
+        if text and status == "extracted":
           out = os.path.join(TEXT, _safe_name(path))
           with open(out, "w", encoding="utf-8") as f:
             f.write(f"# source: {path}\n{text}")
           head = re.sub(r"\s+", " ", text.strip())[:110]
           note = f"{words} words; starts: {head}"
-        flag = " [LIKELY SUPERSEDED/ARCHIVE: check before use]" if STALE.search(path) else ""
-        rows.append(f"{path} ({_size(size)}){flag}" + (f"\n    {note}" if note else ""))
+        clues = revision_clues(path)
+        stale = bool(STALE.search(path))
+        manifest.append({"path": path, "ext": os.path.splitext(fn)[1].lower(), "size": size,
+                         "mtime": int(os.path.getmtime(path)), "revision": clues["revision"],
+                         "date": clues["date"], "stem": clues["stem"], "extraction": status,
+                         "stale_name": stale})
+        flag = " [LIKELY SUPERSEDED/ARCHIVE: check before use]" if stale else ""
+        rev = "".join(f" [{k} {clues[k]}]" for k in ("revision", "date") if clues[k])
+        unread = " [UNREADABLE: unresolved evidence]" if status == "failed" else ""
+        rows.append(f"{path} ({_size(size)}){rev}{flag}{unread}" + (f"\n    {note}" if note else ""))
+  # same document in several revisions/dates: list them so the agent picks the governing one
+  groups: dict[str, list[dict]] = {}
+  for m in manifest:
+    if m["stem"]:
+      groups.setdefault(m["stem"] + m["ext"], []).append(m)
+  multi = [g for g in groups.values() if len(g) > 1 and any(x["revision"] or x["date"] for x in g)]
   extra = f"\n[... {n - max_files} more files not indexed]" if n > max_files else ""
+  if multi:
+    extra += "\n\nPossible revision sets (file-name clues only; confirm issue status in transmittals/emails):"
+    for g in multi[:40]:
+      extra += "\n- " + "; ".join(f"{x['path']} (rev {x['revision'] or '?'}, {x['date'] or 'no date'})" for x in g)
   index = "\n".join(rows) + extra
   with open(os.path.join(WORK, "INDEX.md"), "w", encoding="utf-8") as f:
     f.write(index)
+  with open(MANIFEST, "w", encoding="utf-8") as f:
+    json.dump(manifest, f, indent=1)
   return index
 
 
@@ -525,7 +597,10 @@ def search(pattern: str, max_hits: int = 60) -> str:
 
 # --------------------------------------------------------------- checks ----
 def check(paths: list[str]) -> str:
-  """Validates deliverables: exists, non-empty, and opens as its format."""
+  """Validates deliverables: exists, non-empty, and opens as its format.
+
+  Also writes checks.json (name, status, path, detail) for the run record.
+  """
   out = []
   for p in paths:
     if p.endswith("/"):
@@ -538,6 +613,18 @@ def check(paths: list[str]) -> str:
         out.append("  " + _check_file(f))
       continue
     out.append(_check_file(p))
+  records = []
+  for line in out:
+    word, _, rest = line.strip().partition(" ")
+    status = {"ok": "pass", "folder": "pass"}.get(word, "fail")
+    path = rest.split(" (")[0].split(":")[0] if word != "folder" else rest.split(":")[0]
+    records.append({"name": "deliverable_format", "status": status, "path": path, "detail": line.strip()})
+  try:
+    os.makedirs(WORK, exist_ok=True)
+    with open(CHECKS, "w", encoding="utf-8") as f:
+      json.dump(records, f, indent=1)
+  except OSError:
+    pass
   return "\n".join(out)
 
 
