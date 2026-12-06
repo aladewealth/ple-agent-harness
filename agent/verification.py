@@ -21,7 +21,7 @@ def deliverable_hints(instruction: str, workdir: str) -> list[str]:
       if not re.search(r"\.[A-Za-z0-9]{1,5}$|/$", p) or p.startswith(("http", "-")):
         continue
       if not p.startswith("/"):
-        if "/" not in p and not re.search(r"output|deliver", sentence, re.I):
+        if "/" not in p and not re.search(r"output|deliver|file named|files named", sentence, re.I):
           continue
         p = base.rstrip("/") + "/" + p
       if p not in found:

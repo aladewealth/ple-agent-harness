@@ -144,10 +144,23 @@ async def reconcile_case():
   assert rec["final_status"] == "finished" and rec["tool_calls"] == 1 and rec["model_calls"] >= 3
 
 
+async def fallback_case():
+  """The model never answers with text: the harness still sends a non-empty final message."""
+  wd = tempfile.mkdtemp(prefix="ple_task_")
+  script = Script([("text", ""), ("text", ""), ("text", ""), ("text", "")])
+  core.client = types.SimpleNamespace(chat=types.SimpleNamespace(completions=script))
+  s = FakeSession(f"Save the memo to `{wd}/memo.md`.", 300)
+  s.workdir = wd
+  final = await serve.solve(s)
+  print("--- fallback case:", final[:200].replace("\n", " | "))
+  assert final.startswith("Final summary (assembled by the harness") and "MISSING" in final
+
+
 async def main():
   await run_case(300)    # smoke-sized: no inventory, no review
   await run_case(7200)   # long task: inventory + reviewer
   await reconcile_case()
+  await fallback_case()
 
 
 asyncio.run(main())

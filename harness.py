@@ -124,6 +124,9 @@ class Agent(core.Agent):
     self.checkpointed = False
     self.reviews = 0
     self.reconciled = False
+    limit = session.limits.get("agent_timeout_sec") or 0
+    if 0 < limit < INVENTORY_MIN_TASK_SEC and not os.environ.get("REASONING_EFFORT"):
+      self.effort = {"reasoning_effort": "low"}  # a few-minute task: answer fast
     self.state = TaskState(None if read_only else session.log)
     self.disciplines = disciplines.classify(session.instruction)
     self.discipline_text = disciplines.checklist(self.disciplines)
@@ -271,6 +274,28 @@ class Agent(core.Agent):
       self.messages[-1]["content"] += note
       if self.prompt_tokens > self.compact_at():
         await self.compact()
+
+  async def fallback_summary(self) -> str:
+    """A final message built from the files on disk when the model gave none (graders read it)."""
+    parts = ["Final summary (assembled by the harness: the model did not return one, usually because the"
+             " model endpoint was unavailable near the end)."]
+    try:
+      if self.hints:
+        parts.append("Deliverables on disk:\n" + await self.check_deliverables(self.hints))
+      else:
+        out = await self.session.exec(
+            f"find {shlex.quote(self.session.workdir)} -maxdepth 4 -type f -newer"
+            f" {shlex.quote(self.work)}/pleutil.py -not -path '*/.git/*' 2>/dev/null | head -50", 30)
+        files = (out.get("output") or "").strip()
+        parts.append("Files written during the task:\n" + (files or "(none found)"))
+    except (taskbridge.TaskError, OSError):
+      pass
+    if self.plan_text:
+      parts.append("Plan and status:\n" + core.clip(self.plan_text, 6000))
+    if self.ledger_count:
+      parts.append("Key inputs and results (evidence ledger):\n" + await self.ledger_text(6000))
+    parts.append("All outputs require review by a qualified licensed engineer before any real-world use.")
+    return "\n\n".join(parts)
 
   async def track(self, name: str, args: Any) -> None:
     """State transitions from what the agent just did."""
@@ -535,6 +560,9 @@ async def solve(session: taskbridge.Session) -> str:
   status = "finished"
   try:
     answer = await agent.run()
+    if not core.visible(answer or ""):
+      status = "finished:fallback_summary"
+      answer = await agent.fallback_summary()
     await agent.state.advance("FINALIZED")
     return answer
   except taskbridge.Cancelled:
@@ -550,8 +578,9 @@ async def solve(session: taskbridge.Session) -> str:
         files = await agent.check_deliverables(agent.hints)
     except Exception:  # pylint: disable=broad-except
       pass
-    return (session.final_message or "The harness stopped early.") + (
-        "\n\nDeliverables on disk:\n" + files if files else "")
+    if core.visible(session.final_message or ""):
+      return session.final_message + ("\n\nDeliverables on disk:\n" + files if files else "")
+    return await agent.fallback_summary()
   finally:
     await agent.state.emit(model=MODEL, disciplines=agent.disciplines, final_status=status,
                            deliverables_named=len(agent.hints))

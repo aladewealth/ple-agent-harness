@@ -16,7 +16,7 @@ concurrency:
 jobs:
   kit-check:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 90
     env:
       GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
       MODEL_ID: ${{ inputs.model || 'gemini-3.8-flash' }}
@@ -60,8 +60,14 @@ jobs:
             rc=$?
             set -e
             cat ../kit-check.log
-            if [ $rc = 0 ]; then break; fi
-            if ! grep -A3 -E "^\[FAIL\]" ../kit-check.log | grep -qiE "HTTP (429|500|502|503|504)|high demand|UNAVAILABLE|overloaded"; then break; fi
+            missing=0
+            for st in model listen smoke mcp cancel; do grep -qE "^\[PASS\] ${st}\b" ../kit-check.log || missing=1; done
+            [ $rc = 0 ] && [ $missing = 0 ] && break
+            transient=0
+            grep -A3 -E "^\[(FAIL|WARN)\]" ../kit-check.log | grep -qiE "HTTP (429|500|502|503|504)|high demand|UNAVAILABLE|overloaded" && transient=1
+            grep -qiE "Error code: (429|500|502|503|504)|high demand" ~/.cache/plebench/*/serve-*.log ~/.cache/plebench/*/serve.log 2>/dev/null && transient=1
+            if [ $transient = 0 ]; then break; fi
+            mkdir -p ../kit-try-$try && cp ~/.cache/plebench/*/serve*.log ../kit-try-$try/ 2>/dev/null || true
             echo "transient model error on try $try; waiting before retrying"; sleep $((60 * try))
           done
           exit $rc
@@ -83,6 +89,7 @@ jobs:
           name: kit-check-logs-${{ github.run_id }}
           path: |
             kit-check.log
+            kit-try-*/**
             ~/.cache/plebench/**/*.log
             ~/.cache/plebench/**/*.json
           if-no-files-found: ignore
