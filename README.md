@@ -1,6 +1,6 @@
 # ple-agent-harness
 
-Autonomous agent harness for Google x Kaggle "Agent Harness on Physical-Engineering's Last Exam" (PLE). It speaks the official PLE serve protocol v1 and declares `google-cloud/claude-opus-5-5` in `submission.yaml`. It is a benchmark tool: its outputs are not engineering approval and need review by qualified licensed engineers before any real-world use.
+Autonomous agent harness for Google x Kaggle "Agent Harness on Physical-Engineering's Last Exam" (PLE). It speaks the official PLE serve protocol v1 and declares `google-cloud/gemini-4-argon` in `submission.yaml`. It is a benchmark tool: its outputs are not engineering approval and need review by qualified licensed engineers before any real-world use.
 
 ## Architecture
 

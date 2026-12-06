@@ -13,7 +13,7 @@ on:
     inputs:
       model:
         description: "AI Studio model id"
-        default: "gemini-3.8-flash"
+        default: "gemini-4-argon"
       tasks:
         description: "Comma-separated dev task ids"
         default: "wind-diaphragm-shear"
