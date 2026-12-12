@@ -43,6 +43,8 @@ jobs:
                 model: gemini/${STUDIO_MODEL}
                 api_key: os.environ/GEMINI_API_KEY
                 num_retries: 6
+                # Gemma on AI Studio rejects a thinking budget (400); drop what maps to it
+                additional_drop_params: ["reasoning_effort", "thinking"]
                 timeout: 600
           litellm_settings:
             drop_params: true
