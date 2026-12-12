@@ -20,6 +20,9 @@ on:
       budget_min:
         description: "HARNESS_BUDGET_MIN for the harness (minutes per task)"
         default: "150"
+      full_resources:
+        description: "Keep each task's own cpus/memory (needs a 4-core runner)"
+        default: "false"
 jobs:
   eval:
     runs-on: ubuntu-latest
@@ -30,6 +33,7 @@ jobs:
       TASKS: ${{ inputs.tasks }}
       MODEL_ID: ${{ inputs.model }}
       BUDGET_MIN: ${{ inputs.budget_min }}
+      FULL_RESOURCES: ${{ inputs.full_resources }}
     steps:
       - name: Free runner disk (MCP world images are ~17 GB)
         run: |
@@ -63,7 +67,7 @@ jobs:
           dest = pathlib.Path("../devtasks").resolve()
           snapshot_download(repo_id=repo, repo_type="dataset", revision=rev, local_dir=dest,
                             token=os.environ["HF_TOKEN"], allow_patterns=[f"tasks/{t}/**" for t in ids])
-          for t in ids:
+          for t in ids if os.environ.get("FULL_RESOURCES") != "true" else []:
               p = dest / "tasks" / t / "task.toml"
               s = p.read_text()
               s = re.sub(r"(?m)^(\s*)cpus\s*=\s*[0-9.]+", lambda m: f"{m.group(1)}cpus = 2", s)
