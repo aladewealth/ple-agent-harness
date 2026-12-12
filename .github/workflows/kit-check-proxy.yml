@@ -4,6 +4,9 @@ name: kit-check-proxy
 # the google-cloud name to the matching Google AI Studio model on our free key.
 # Default: google-cloud/gemma-4-26b -> AI Studio gemma-4-26b-a4b-it (no GCP billing).
 on:
+  push:
+    branches: [harness-v2]
+    paths: ['.github/workflows/kit-check-proxy.yml']
   workflow_dispatch:
     inputs:
       model:
@@ -18,8 +21,8 @@ jobs:
     timeout-minutes: 90
     env:
       GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-      MODEL_ID: ${{ inputs.model }}
-      STUDIO_MODEL: ${{ inputs.studio_model }}
+      MODEL_ID: ${{ inputs.model || 'gemma-4-26b' }}
+      STUDIO_MODEL: ${{ inputs.studio_model || 'gemma-4-26b-a4b-it' }}
     steps:
       - uses: actions/checkout@v4
         with:
