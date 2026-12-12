@@ -1,0 +1,88 @@
+name: kit-check-proxy
+# Runs the official PLE `kit check` with the entry declaring a real google-cloud/<id>
+# model, served by a local LiteLLM proxy (as docs/models.md allows) that routes
+# the google-cloud name to the matching Google AI Studio model on our free key.
+# Default: google-cloud/gemma-4-26b -> AI Studio gemma-4-26b-a4b-it (no GCP billing).
+on:
+  workflow_dispatch:
+    inputs:
+      model:
+        description: "google-cloud model id to declare"
+        default: "gemma-4-26b"
+      studio_model:
+        description: "AI Studio model that serves it"
+        default: "gemma-4-26b-a4b-it"
+jobs:
+  kit-check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      MODEL_ID: ${{ inputs.model }}
+      STUDIO_MODEL: ${{ inputs.studio_model }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: entry
+      - uses: astral-sh/setup-uv@v5
+      - name: Clone official PLE repo
+        run: git clone --depth 1 https://github.com/google-research/ple.git ple
+      - name: Install Harbor
+        run: uv tool install harbor==0.20.0 --with websockets
+      - name: Start LiteLLM proxy (google-cloud name -> AI Studio)
+        run: |
+          test -n "$GEMINI_API_KEY" || { echo "GEMINI_API_KEY secret missing"; exit 1; }
+          echo "MODEL_PROXY_KEY=$(openssl rand -hex 24)" >> "$GITHUB_ENV"
+          cat > proxy.yaml <<YAML
+          model_list:
+            - model_name: ${MODEL_ID}
+              litellm_params:
+                model: gemini/${STUDIO_MODEL}
+                api_key: os.environ/GEMINI_API_KEY
+                num_retries: 6
+                timeout: 600
+          litellm_settings:
+            drop_params: true
+          general_settings:
+            master_key: os.environ/MODEL_PROXY_KEY
+          YAML
+          cat proxy.yaml
+      - name: Run proxy in background
+        run: |
+          nohup uv run --no-project --python 3.11 --with 'litellm[proxy,google]==1.90.0' litellm \
+            --config proxy.yaml --host 0.0.0.0 --port 4000 > proxy.log 2>&1 &
+          for i in $(seq 1 60); do curl -sf localhost:4000/health/liveliness && break; sleep 3; done
+          curl -s localhost:4000/v1/chat/completions -H "Authorization: Bearer $MODEL_PROXY_KEY" \
+            -H 'Content-Type: application/json' \
+            -d "{\"model\":\"${MODEL_ID}\",\"messages\":[{\"role\":\"user\",\"content\":\"Say ok\"}]}" | head -c 600; echo
+      - name: Make google-cloud variant of the entry
+        run: |
+          rm -rf check-entry && cp -r entry check-entry && rm -rf check-entry/.github check-entry/.git
+          cd check-entry
+          sed -i -E "s#^model_api:.*#model_api: google-cloud/${MODEL_ID}#" submission.yaml
+          grep model_api submission.yaml
+          git init -q && git add -A && git -c user.name=ci -c user.email=ci@example.invalid commit -qm "proxy check variant"
+          cd .. && printf 'MODEL_PROXY_URL=http://localhost:4000\nMODEL_PROXY_KEY=%s\n' "${MODEL_PROXY_KEY}" > check.env
+      - name: kit check
+        working-directory: ple
+        run: |
+          set +e
+          uv run python -m kit check ../check-entry --env-file ../check.env --cancel-test > ../kit-check.log 2>&1
+          rc=$?
+          cat ../kit-check.log
+          exit $rc
+      - name: Stage summary
+        if: always()
+        run: |
+          grep -E "^\[(PASS|WARN|FAIL|skip)\]" kit-check.log || true
+          tail -n 40 proxy.log | grep -viE "key|token" || true
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kit-check-proxy-${{ github.run_id }}
+          path: |
+            kit-check.log
+            ~/.cache/plebench/**/*.log
+            ~/.cache/plebench/**/*.json
+          if-no-files-found: ignore
