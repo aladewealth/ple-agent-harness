@@ -23,6 +23,12 @@ on:
       full_resources:
         description: "Keep each task's own cpus/memory (needs a 4-core runner)"
         default: "false"
+      multi_key:
+        description: "Serve the model via a LiteLLM proxy rotating GEMINI_API_KEY, _2, _3 (a key that hits 429 cools down; the next is used)"
+        default: "false"
+      cloud_name:
+        description: "google-cloud model id the entry declares when multi_key=true (proxy serves it with the AI Studio model above)"
+        default: "gemma-4-26b"
 jobs:
   eval:
     runs-on: ubuntu-latest
@@ -34,6 +40,10 @@ jobs:
       MODEL_ID: ${{ inputs.model }}
       BUDGET_MIN: ${{ inputs.budget_min }}
       FULL_RESOURCES: ${{ inputs.full_resources }}
+      MULTI_KEY: ${{ inputs.multi_key }}
+      CLOUD_NAME: ${{ inputs.cloud_name }}
+      GEMINI_API_KEY_2: ${{ secrets.GEMINI_API_KEY_2 }}
+      GEMINI_API_KEY_3: ${{ secrets.GEMINI_API_KEY_3 }}
     steps:
       - name: Free runner disk (MCP world images are ~17 GB)
         run: |
@@ -76,6 +86,33 @@ jobs:
               print(f"--- {t}/task.toml (dev-only resources)"); print(s)
           PY
           rm -rf ../devtasks/.cache
+      - name: Start multi-key LiteLLM proxy
+        if: ${{ inputs.multi_key == 'true' }}
+        run: |
+          echo "MODEL_PROXY_KEY=$(openssl rand -hex 24)" >> "$GITHUB_ENV"
+          python3 - <<'PY'
+          import os
+          keys = [k for k in ("GEMINI_API_KEY", "GEMINI_API_KEY_2", "GEMINI_API_KEY_3") if os.environ.get(k)]
+          print("keys in rotation:", len(keys))
+          out = ["model_list:"]
+          for k in keys:
+              out += ["  - model_name: " + os.environ["CLOUD_NAME"],
+                      "    litellm_params:",
+                      "      model: gemini/" + os.environ["MODEL_ID"],
+                      "      api_key: os.environ/" + k,
+                      "      tpm: 16000",
+                      "      timeout: 600",
+                      '      additional_drop_params: ["reasoning_effort", "thinking"]']
+          out += ["router_settings:", "  routing_strategy: usage-based-routing-v2",
+                  "  num_retries: 8", "  retry_after: 20", "  allowed_fails: 1", "  cooldown_time: 60",
+                  "litellm_settings:", "  drop_params: true",
+                  "general_settings:", "  master_key: os.environ/MODEL_PROXY_KEY"]
+          open("proxy.yaml", "w").write("\n".join(out) + "\n")
+          PY
+          grep -v api_key proxy.yaml
+          nohup uv run --no-project --python 3.11 --with 'litellm[proxy,google]==1.90.0' litellm \
+            --config proxy.yaml --host 0.0.0.0 --port 4000 > proxy.log 2>&1 &
+          for i in $(seq 1 60); do curl -sf localhost:4000/health/liveliness && break; sleep 3; done
       - name: Make AI Studio variant of the entry
         run: |
           rm -rf dev-entry && cp -r entry dev-entry && rm -rf dev-entry/.git dev-entry/.github
@@ -89,7 +126,13 @@ jobs:
           p.write_text(s)
           print(s)
           PY
-          printf 'GEMINI_API_KEY=%s\nHF_TOKEN=%s\n' "${GEMINI_API_KEY}" "${HF_TOKEN}" > dev.env
+          if [ "$MULTI_KEY" = "true" ]; then
+            sed -i -E "s#^model_api:.*#model_api: google-cloud/${CLOUD_NAME}#" dev-entry/submission.yaml
+            printf 'MODEL_PROXY_URL=http://localhost:4000\nMODEL_PROXY_KEY=%s\nJUDGE_MODEL=%s\nHF_TOKEN=%s\n' "${MODEL_PROXY_KEY}" "${CLOUD_NAME}" "${HF_TOKEN}" > dev.env
+          else
+            printf 'GEMINI_API_KEY=%s\nHF_TOKEN=%s\n' "${GEMINI_API_KEY}" "${HF_TOKEN}" > dev.env
+          fi
+          grep model_api dev-entry/submission.yaml
       - name: Run dev tasks
         working-directory: ple
         run: |
