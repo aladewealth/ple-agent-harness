@@ -100,11 +100,10 @@ jobs:
                       "    litellm_params:",
                       "      model: gemini/" + os.environ["MODEL_ID"],
                       "      api_key: os.environ/" + k,
-                      "      tpm: 16000",
                       "      timeout: 600",
                       '      additional_drop_params: ["reasoning_effort", "thinking"]']
-          out += ["router_settings:", "  routing_strategy: usage-based-routing-v2",
-                  "  num_retries: 8", "  retry_after: 20", "  allowed_fails: 1", "  cooldown_time: 60",
+          out += ["router_settings:", "  routing_strategy: simple-shuffle",
+                  "  num_retries: 6", "  retry_after: 15", "  allowed_fails: 0", "  cooldown_time: 65",
                   "litellm_settings:", "  drop_params: true",
                   "general_settings:", "  master_key: os.environ/MODEL_PROXY_KEY"]
           open("proxy.yaml", "w").write("\n".join(out) + "\n")
@@ -123,6 +122,9 @@ jobs:
           s = re.sub(r"(?m)^model_api:.*$", f"model_api: gemini/{os.environ['MODEL_ID']}", s)
           s = re.sub(r"(?ms)^env:.*\Z", "", s).rstrip() + "\n"
           s += f'env:\n  HARNESS_BUDGET_MIN: "{int(float(os.environ["BUDGET_MIN"]))}"\n'
+          if os.environ.get("MULTI_KEY") == "true":
+              # free-tier AI Studio caps input at 16k tokens/min per key: keep every call well under it
+              s += '  COMPACT_AT_TOKENS: "9000"\n  TOOL_RESULT_CHARS: "12000"\n  INDEX_CHARS: "8000"\n  MAX_OUTPUT_TOKENS: "4096"\n'
           p.write_text(s)
           print(s)
           PY

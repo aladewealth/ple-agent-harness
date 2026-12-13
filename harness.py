@@ -62,7 +62,7 @@ REVIEW_MIN_TASK_SEC = 1800
 REVIEW_MIN_LEFT_SEC = 1200
 REVIEW_MAX_STEPS = 40
 INVENTORY_MIN_TASK_SEC = 900  # skip the document index on smoke-sized tasks
-INDEX_CHARS = 24_000
+INDEX_CHARS = int(os.environ.get("INDEX_CHARS", "24000"))
 CHECKPOINT_STEP = 45  # nudge for a first complete deliverable by this step
 # Waits between failed model calls; a Retry-After header can lengthen one.
 core.RETRY_WAITS = (5, 15, 30, 60, 90, 120, 180, 240, 300)
