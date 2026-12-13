@@ -48,6 +48,7 @@ import openai
 
 import model_client as core
 import taskbridge
+import tracing
 from agent import disciplines
 from agent import evidence as evidence_mod
 from agent import tools as tool_defs
@@ -407,6 +408,7 @@ class Agent(core.Agent):
     return verification.repair_message(status, verdict, must_fix)
 
   # ---------------------------------------------------------------- tools --
+  @tracing.trace_tool
   async def run_tool(self, name: str, args: dict[str, Any]) -> str:
     if self.read_only and name not in READ_ONLY_TOOLS and name != "mcp_find":
       return "error: the reviewer may not change files or records"
@@ -559,7 +561,11 @@ async def solve(session: taskbridge.Session) -> str:
   agent = Agent(session)
   status = "finished"
   try:
-    answer = await agent.run()
+    with tracing.agent_span("ple-agent-harness", MODEL) as _tx:
+      try:
+        answer = await agent.run()
+      finally:
+        tracing.record_usage(_tx, agent)
     if not core.visible(answer or ""):
       status = "finished:fallback_summary"
       answer = await agent.fallback_summary()
@@ -587,4 +593,7 @@ async def solve(session: taskbridge.Session) -> str:
 
 
 if __name__ == "__main__":
-  taskbridge.run(solve)
+  try:
+    taskbridge.run(solve)
+  finally:
+    tracing.flush()

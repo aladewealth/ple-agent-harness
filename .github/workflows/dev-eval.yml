@@ -41,6 +41,7 @@ jobs:
       BUDGET_MIN: ${{ inputs.budget_min }}
       FULL_RESOURCES: ${{ inputs.full_resources }}
       MULTI_KEY: ${{ inputs.multi_key }}
+      SENTRY_DSN: ${{ secrets.SENTRY_DSN }}
       CLOUD_NAME: ${{ inputs.cloud_name }}
       GEMINI_API_KEY_2: ${{ secrets.GEMINI_API_KEY_2 }}
       GEMINI_API_KEY_3: ${{ secrets.GEMINI_API_KEY_3 }}
@@ -127,6 +128,10 @@ jobs:
               s += '  COMPACT_AT_TOKENS: "9000"\n  TOOL_RESULT_CHARS: "12000"\n  INDEX_CHARS: "8000"\n  MAX_OUTPUT_TOKENS: "4096"\n'
           p.write_text(s)
           print(s)
+          if os.environ.get("SENTRY_DSN"):
+              # dev runs only: Sentry Agent Tracing (value never printed)
+              p.write_text(s + '  SENTRY_DSN: "' + os.environ['SENTRY_DSN'] + '"\n')
+              print("  SENTRY_DSN: (set)")
           PY
           if [ "$MULTI_KEY" = "true" ]; then
             sed -i -E "s#^model_api:.*#model_api: google-cloud/${CLOUD_NAME}#" dev-entry/submission.yaml
