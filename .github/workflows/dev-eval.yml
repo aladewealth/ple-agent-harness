@@ -1,23 +1,67 @@
 name: dev-eval
 # Dev-set run of this harness on Google AI Studio (gemini/<model>), local runs only.
 # Needs repo secrets GEMINI_API_KEY and HF_TOKEN (gated PLE dataset).
+#
+# GitHub's runner has 2 CPUs and ~7 GB, while most PLE tasks ask for 4 CPUs and
+# 8 GB, which Docker refuses. This workflow downloads the dev tasks itself and
+# rewrites every `cpus` to 2 and `memory_mb` to 4096 in task.toml (dev only:
+# this changes the task digests, so these runs are for our own measurement and
+# never for the artifacts we submit). Timed checks may score lower than on the
+# leaderboard's bigger machines.
 on:
   workflow_dispatch:
     inputs:
       model:
         description: "AI Studio model id"
-        default: "gemini-3.8-flash"
+        default: "gemini-4-argon"
       tasks:
         description: "Comma-separated dev task ids"
         default: "wind-diaphragm-shear"
+      budget_min:
+        description: "HARNESS_BUDGET_MIN for the harness (minutes per task)"
+        default: "150"
+      full_resources:
+        description: "Keep each task's own cpus/memory (needs a 4-core runner)"
+        default: "false"
+      multi_key:
+        description: "Serve the model via a LiteLLM proxy rotating GEMINI_API_KEY, _2, _3 (a key that hits 429 cools down; the next is used)"
+        default: "false"
+      cloud_name:
+        description: "google-cloud model id the entry declares when multi_key=true (proxy serves it with the AI Studio model above)"
+        default: "gemma-4-26b"
+      vllm_url:
+        description: "Base URL of a self-hosted vLLM server (http://IP:8000) serving gemma-4-26b; with multi_key=true the proxy routes there instead of AI Studio"
+        default: ""
 jobs:
   eval:
     runs-on: ubuntu-latest
-    timeout-minutes: 360
+    timeout-minutes: 350
     env:
       GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
       HF_TOKEN: ${{ secrets.HF_TOKEN }}
+      TASKS: ${{ inputs.tasks }}
+      MODEL_ID: ${{ inputs.model }}
+      BUDGET_MIN: ${{ inputs.budget_min }}
+      FULL_RESOURCES: ${{ inputs.full_resources }}
+      MULTI_KEY: ${{ inputs.multi_key }}
+      SENTRY_DSN: ${{ secrets.SENTRY_DSN }}
+      CLOUD_NAME: ${{ inputs.cloud_name }}
+      VLLM_URL: ${{ inputs.vllm_url }}
+      VLLM_API_KEY: ${{ secrets.VLLM_API_KEY }}
+      GEMINI_API_KEY_2: ${{ secrets.GEMINI_API_KEY_2 }}
+      GEMINI_API_KEY_3: ${{ secrets.GEMINI_API_KEY_3 }}
     steps:
+      - name: Free runner disk (MCP world images are ~17 GB)
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/share/swift \
+            /usr/local/share/powershell /usr/local/share/chromium /usr/local/lib/node_modules \
+            /opt/microsoft /opt/google /usr/lib/jvm "$AGENT_TOOLSDIRECTORY" || true
+          sudo docker image prune --all --force >/dev/null || true
+          sudo swapoff -a || true; sudo rm -f /mnt/swapfile /swapfile || true
+          sudo fallocate -l 6G /mnt/swapfile && sudo chmod 600 /mnt/swapfile && sudo mkswap /mnt/swapfile >/dev/null && sudo swapon /mnt/swapfile || true
+          df -h / /mnt; free -h; nproc
       - uses: actions/checkout@v4
         with:
           path: entry
@@ -26,17 +70,109 @@ jobs:
       - uses: astral-sh/setup-uv@v5
       - name: Install Harbor
         run: uv tool install harbor==0.20.0 --with websockets
+      - name: Download dev tasks and fit them to a 2-CPU runner
+        working-directory: ple
+        run: |
+          uv run python - <<'PY'
+          import os, re, pathlib, yaml
+          from huggingface_hub import HfApi, snapshot_download
+          repo = yaml.safe_load(open("eval/dev_set.yaml"))["tasks_repo"]
+          ids = [t.strip() for t in os.environ["TASKS"].split(",") if t.strip()]
+          rev = HfApi().dataset_info(repo, token=os.environ["HF_TOKEN"]).sha
+          print("dataset", repo, "commit", rev[:12], "tasks", ids)
+          dest = pathlib.Path("../devtasks").resolve()
+          snapshot_download(repo_id=repo, repo_type="dataset", revision=rev, local_dir=dest,
+                            token=os.environ["HF_TOKEN"], allow_patterns=[f"tasks/{t}/**" for t in ids])
+          for t in ids if os.environ.get("FULL_RESOURCES") != "true" else []:
+              p = dest / "tasks" / t / "task.toml"
+              s = p.read_text()
+              s = re.sub(r"(?m)^(\s*)cpus\s*=\s*[0-9.]+", lambda m: f"{m.group(1)}cpus = 2", s)
+              s = re.sub(r"(?m)^(\s*)memory_mb\s*=\s*[0-9.]+", lambda m: f"{m.group(1)}memory_mb = 4096", s)
+              p.write_text(s)
+              print(f"--- {t}/task.toml (dev-only resources)"); print(s)
+          PY
+          rm -rf ../devtasks/.cache
+      - name: Start multi-key LiteLLM proxy
+        if: ${{ inputs.multi_key == 'true' }}
+        run: |
+          echo "MODEL_PROXY_KEY=$(openssl rand -hex 24)" >> "$GITHUB_ENV"
+          python3 - <<'PY'
+          import os
+          keys = [k for k in ("GEMINI_API_KEY", "GEMINI_API_KEY_2", "GEMINI_API_KEY_3") if os.environ.get(k)]
+          print("keys in rotation:", len(keys))
+          out = ["model_list:"]
+          if os.environ.get("VLLM_URL"):
+              keys = []
+              print("routing to self-hosted vLLM")
+              out += ["  - model_name: " + os.environ["CLOUD_NAME"],
+                      "    litellm_params:",
+                      "      model: openai/gemma-4-26b",
+                      "      api_base: " + os.environ["VLLM_URL"].rstrip("/") + "/v1",
+                      "      api_key: os.environ/VLLM_API_KEY",
+                      "      timeout: 900",
+                      '      additional_drop_params: ["reasoning_effort", "thinking"]']
+          for k in keys:
+              out += ["  - model_name: " + os.environ["CLOUD_NAME"],
+                      "    litellm_params:",
+                      "      model: gemini/" + os.environ["MODEL_ID"],
+                      "      api_key: os.environ/" + k,
+                      "      timeout: 600",
+                      '      additional_drop_params: ["reasoning_effort", "thinking"]']
+          out += ["router_settings:", "  routing_strategy: simple-shuffle",
+                  "  num_retries: 6", "  retry_after: 15", "  allowed_fails: 0", "  cooldown_time: 65",
+                  "litellm_settings:", "  drop_params: true",
+                  "general_settings:", "  master_key: os.environ/MODEL_PROXY_KEY"]
+          open("proxy.yaml", "w").write("\n".join(out) + "\n")
+          PY
+          grep -v api_key proxy.yaml
+          nohup uv run --no-project --python 3.11 --with 'litellm[proxy,google]==1.90.0' litellm \
+            --config proxy.yaml --host 0.0.0.0 --port 4000 > proxy.log 2>&1 &
+          for i in $(seq 1 60); do curl -sf localhost:4000/health/liveliness && break; sleep 3; done
       - name: Make AI Studio variant of the entry
         run: |
           rm -rf dev-entry && cp -r entry dev-entry && rm -rf dev-entry/.git dev-entry/.github
-          sed -i -E "s#^model_api:.*#model_api: gemini/${{ inputs.model }}#" dev-entry/submission.yaml
+          python3 - <<'PY'
+          import os, re, pathlib
+          p = pathlib.Path("dev-entry/submission.yaml")
+          s = p.read_text()
+          s = re.sub(r"(?m)^model_api:.*$", f"model_api: gemini/{os.environ['MODEL_ID']}", s)
+          s = re.sub(r"(?ms)^env:.*\Z", "", s).rstrip() + "\n"
+          s += f'env:\n  HARNESS_BUDGET_MIN: "{int(float(os.environ["BUDGET_MIN"]))}"\n'
+          if os.environ.get("VLLM_URL"):
+              # self-hosted vLLM, 32k context window
+              s += '  COMPACT_AT_TOKENS: "22000"\n  TOOL_RESULT_CHARS: "16000"\n  MAX_OUTPUT_TOKENS: "4096"\n'
+          elif os.environ.get("MULTI_KEY") == "true":
+              # free-tier AI Studio caps input at 16k tokens/min per key: keep every call well under it
+              s += '  COMPACT_AT_TOKENS: "9000"\n  TOOL_RESULT_CHARS: "12000"\n  INDEX_CHARS: "8000"\n  MAX_OUTPUT_TOKENS: "4096"\n'
+          p.write_text(s)
+          print(s)
+          if os.environ.get("SENTRY_DSN"):
+              # dev runs only: Sentry Agent Tracing (value never printed)
+              p.write_text(s + '  SENTRY_DSN: "' + os.environ['SENTRY_DSN'] + '"\n')
+              print("  SENTRY_DSN: (set)")
+          PY
+          if [ "$MULTI_KEY" = "true" ]; then
+            sed -i -E "s#^model_api:.*#model_api: google-cloud/${CLOUD_NAME}#" dev-entry/submission.yaml
+            printf 'MODEL_PROXY_URL=http://localhost:4000\nMODEL_PROXY_KEY=%s\nJUDGE_MODEL=%s\nHF_TOKEN=%s\n' "${MODEL_PROXY_KEY}" "${CLOUD_NAME}" "${HF_TOKEN}" > dev.env
+          else
+            printf 'GEMINI_API_KEY=%s\nHF_TOKEN=%s\n' "${GEMINI_API_KEY}" "${HF_TOKEN}" > dev.env
+          fi
           grep model_api dev-entry/submission.yaml
-          printf 'GEMINI_API_KEY=%s\nHF_TOKEN=%s\n' "${GEMINI_API_KEY}" "${HF_TOKEN}" > dev.env
       - name: Run dev tasks
         working-directory: ple
         run: |
+          set -o pipefail
           uv run python eval/run.py ../dev-entry --env-file ../dev.env \
-            --tasks "${{ inputs.tasks }}" --out ../run 2>&1 | tee ../dev-eval.log
+            --tasks "${TASKS}" --tasks-dir ../devtasks/tasks --trials 1 --no-export \
+            --out ../run 2>&1 | tee ../dev-eval.log
+      - name: Score
+        if: always()
+        run: |
+          grep -E "score|over [0-9]+ task|^[a-z0-9-]+ +[0-9.]+ " dev-eval.log || true
+          # per-task metrics the harness logs (no task content): score-vs-cost and failure analysis
+          grep -rhoa "RUN_RECORD {.*}" run/ 2>/dev/null | sed 's/^RUN_RECORD //' > run-records.jsonl || true
+          wc -l run-records.jsonl; cat run-records.jsonl | cut -c1-600
+          df -h /
       - name: Upload results
         if: always()
         uses: actions/upload-artifact@v4
@@ -44,5 +180,6 @@ jobs:
           name: dev-eval-${{ github.run_id }}
           path: |
             dev-eval.log
+            run-records.jsonl
             run/**
           if-no-files-found: ignore

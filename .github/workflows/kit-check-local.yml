@@ -1,60 +1,100 @@
-name: kit-check-local
-# Phase 1 plumbing check: runs the official PLE `kit check` against this harness
-# using a tiny open model served by Ollama on the runner (local runs only).
+name: kit-check
+# Runs the official PLE `kit check` (submission.yaml, files, build, model, listen,
+# smoke, MCP and cancel stages) against this harness, with the model swapped to
+# Google AI Studio gemini/<model> for this local check only. Also runs the
+# Docker-free mock smoke test of serve.py first.
 on:
+  pull_request:
   workflow_dispatch:
     inputs:
-      ollama_model:
-        description: "Ollama model tag (must support tool calls)"
-        default: "qwen3:1.7b"
+      model:
+        description: "AI Studio model id"
+        default: "gemini-3.8-flash"
+concurrency:
+  group: kit-check-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   kit-check:
     runs-on: ubuntu-latest
     timeout-minutes: 90
+    env:
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      MODEL_ID: ${{ inputs.model || 'gemini-3.8-flash' }}
     steps:
       - uses: actions/checkout@v4
         with:
           path: entry
+          fetch-depth: 0
+      - uses: astral-sh/setup-uv@v5
+      - name: Compile, unit tests and mock protocol smoke test (no Docker)
+        working-directory: entry
+        run: |
+          uv venv -q --python 3.12 /tmp/mockvenv
+          uv pip install -q --python /tmp/mockvenv/bin/python -r requirements.txt httpx
+          /tmp/mockvenv/bin/python -m py_compile serve.py harness.py model_client.py pleutil.py taskbridge.py agent/*.py
+          /tmp/mockvenv/bin/python tests/unit/test_components.py
+          /tmp/mockvenv/bin/python tests/protocol/mock_smoke.py
       - name: Clone official PLE repo
         run: git clone --depth 1 https://github.com/google-research/ple.git ple
-      - uses: astral-sh/setup-uv@v5
       - name: Install Harbor
         run: uv tool install harbor==0.20.0 --with websockets
-      - name: Free disk and show memory
-        run: free -h && df -h /
-      - name: Start Ollama
+      - name: Make AI Studio variant of the entry
         run: |
-          curl -fsSL https://ollama.com/install.sh | sh
-          sudo systemctl stop ollama || true
-          OLLAMA_HOST=0.0.0.0:11434 OLLAMA_CONTEXT_LENGTH=16384 OLLAMA_NUM_PARALLEL=1 OLLAMA_KEEP_ALIVE=-1 nohup ollama serve > ollama.log 2>&1 &
-          sleep 5
-          ollama pull "${{ inputs.ollama_model }}"
-          curl -s http://localhost:11434/v1/models
-      - name: Make local-model variant of the entry
-        run: |
-          rm -rf local-entry && cp -r entry local-entry && rm -rf local-entry/.git local-entry/.github
-          python3 - <<'PY'
-          import re, pathlib
-          p = pathlib.Path("local-entry/submission.yaml")
-          s = p.read_text()
-          s = re.sub(r"^model_api:.*$", "model_api: openai-compatible/${{ inputs.ollama_model }}\nmodel_base_url: https://llm.example.org/v1", s, flags=re.M)
-          p.write_text(s)
-          print(s)
-          PY
-          echo "MODEL_API_KEY=ollama-local-dummy-key-0000" > local.env
+          test -n "$GEMINI_API_KEY" || { echo "GEMINI_API_KEY secret is not available to this run"; exit 1; }
+          rm -rf check-entry && cp -r entry check-entry && rm -rf check-entry/.github
+          cd check-entry
+          sed -i -E "s#^model_api:.*#model_api: gemini/${MODEL_ID}#" submission.yaml
+          grep model_api submission.yaml
+          # kit check wants the entry at the root of its own repo with everything committed
+          git -c user.name=ci -c user.email=ci@example.invalid commit -qam "local check variant" || true
+          git status --short
+          cd .. && printf 'GEMINI_API_KEY=%s\n' "${GEMINI_API_KEY}" > check.env
       - name: kit check
         working-directory: ple
         run: |
-          uv run python -m kit check ../local-entry \
-            --env-file ../local.env \
-            --model-base-url http://localhost:11434/v1 2>&1 | tee ../kit-check.log
+          # AI Studio sometimes answers 503 "high demand": retry the whole check (at most 3 tries)
+          # only when a FAIL line is a transient model-side error.
+          for try in 1 2 3; do
+            set +e
+            uv run python -m kit check ../check-entry --env-file ../check.env --cancel-test > ../kit-check.log 2>&1
+            rc=$?
+            set -e
+            cat ../kit-check.log
+            missing=0
+            for st in model listen smoke mcp cancel; do grep -qE "^\[PASS\] ${st}\b" ../kit-check.log || missing=1; done
+            [ $rc = 0 ] && [ $missing = 0 ] && break
+            transient=0
+            grep -A3 -E "^\[(FAIL|WARN)\]" ../kit-check.log | grep -qiE "HTTP (429|500|502|503|504)|high demand|UNAVAILABLE|overloaded" && transient=1
+            # the harness reports model errors through the protocol log (smoke.json / mcp.json / relay logs)
+            logs=$(ls ~/.cache/plebench/*/{smoke,mcp,cancel}.json ~/.cache/plebench/*/relay*.log 2>/dev/null || true)
+            if [ -n "$logs" ] && grep -qiE "exceeded your current quota|quota exhausted" $logs; then
+              echo "::error::AI Studio quota for ${MODEL_ID} is exhausted (daily free tier); retrying cannot help"; break
+            fi
+            [ -n "$logs" ] && grep -qiE "Error code: (500|502|503|504)|high demand" $logs && transient=1
+            if [ $transient = 0 ]; then break; fi
+            mkdir -p ../kit-try-$try && cp $logs ../kit-try-$try/ 2>/dev/null || true
+            echo "transient model error on try $try; waiting before retrying"; sleep $((60 * try))
+          done
+          exit $rc
+      - name: Require every harness stage to pass (MCP and cancel included)
+        if: always()
+        run: |
+          grep -E "^\[(PASS|WARN|FAIL|skip)\]" kit-check.log || true
+          ok=1
+          if grep -E "^\[FAIL\]" kit-check.log; then ok=0; fi
+          for st in build model listen smoke mcp cancel; do
+            grep -qE "^\[PASS\] ${st}\b" kit-check.log || { echo "stage ${st} did not PASS"; ok=0; }
+          done
+          # artifacts/ (dev-set outputs) is expected to WARN until we export a submission run
+          test $ok = 1
       - name: Upload logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: kit-check-logs
+          name: kit-check-logs-${{ github.run_id }}
           path: |
             kit-check.log
-            ollama.log
+            kit-try-*/**
             ~/.cache/plebench/**/*.log
+            ~/.cache/plebench/**/*.json
           if-no-files-found: ignore
