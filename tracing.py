@@ -24,12 +24,17 @@ if DSN:
     import sentry_sdk
     from sentry_sdk.integrations.openai import OpenAIIntegration
 
+    try:
+      openai_integration = OpenAIIntegration(include_prompts=INCLUDE_PROMPTS)
+    except TypeError:  # older SDKs take no include_prompts
+      openai_integration = OpenAIIntegration()
+
     sentry_sdk.init(
         dsn=DSN,
         traces_sample_rate=1.0,
         send_default_pii=INCLUDE_PROMPTS,
         environment=os.environ.get("SENTRY_ENVIRONMENT", "ple-dev"),
-        integrations=[OpenAIIntegration(include_prompts=INCLUDE_PROMPTS)],
+        integrations=[openai_integration],
     )
     _sdk = sentry_sdk
     ENABLED = True
