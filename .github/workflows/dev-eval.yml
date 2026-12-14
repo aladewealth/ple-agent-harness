@@ -29,6 +29,9 @@ on:
       cloud_name:
         description: "google-cloud model id the entry declares when multi_key=true (proxy serves it with the AI Studio model above)"
         default: "gemma-4-26b"
+      vllm_url:
+        description: "Base URL of a self-hosted vLLM server (http://IP:8000) serving gemma-4-26b; with multi_key=true the proxy routes there instead of AI Studio"
+        default: ""
 jobs:
   eval:
     runs-on: ubuntu-latest
@@ -43,6 +46,8 @@ jobs:
       MULTI_KEY: ${{ inputs.multi_key }}
       SENTRY_DSN: ${{ secrets.SENTRY_DSN }}
       CLOUD_NAME: ${{ inputs.cloud_name }}
+      VLLM_URL: ${{ inputs.vllm_url }}
+      VLLM_API_KEY: ${{ secrets.VLLM_API_KEY }}
       GEMINI_API_KEY_2: ${{ secrets.GEMINI_API_KEY_2 }}
       GEMINI_API_KEY_3: ${{ secrets.GEMINI_API_KEY_3 }}
     steps:
@@ -96,6 +101,16 @@ jobs:
           keys = [k for k in ("GEMINI_API_KEY", "GEMINI_API_KEY_2", "GEMINI_API_KEY_3") if os.environ.get(k)]
           print("keys in rotation:", len(keys))
           out = ["model_list:"]
+          if os.environ.get("VLLM_URL"):
+              keys = []
+              print("routing to self-hosted vLLM")
+              out += ["  - model_name: " + os.environ["CLOUD_NAME"],
+                      "    litellm_params:",
+                      "      model: openai/gemma-4-26b",
+                      "      api_base: " + os.environ["VLLM_URL"].rstrip("/") + "/v1",
+                      "      api_key: os.environ/VLLM_API_KEY",
+                      "      timeout: 900",
+                      '      additional_drop_params: ["reasoning_effort", "thinking"]']
           for k in keys:
               out += ["  - model_name: " + os.environ["CLOUD_NAME"],
                       "    litellm_params:",
@@ -123,7 +138,10 @@ jobs:
           s = re.sub(r"(?m)^model_api:.*$", f"model_api: gemini/{os.environ['MODEL_ID']}", s)
           s = re.sub(r"(?ms)^env:.*\Z", "", s).rstrip() + "\n"
           s += f'env:\n  HARNESS_BUDGET_MIN: "{int(float(os.environ["BUDGET_MIN"]))}"\n'
-          if os.environ.get("MULTI_KEY") == "true":
+          if os.environ.get("VLLM_URL"):
+              # self-hosted vLLM, 32k context window
+              s += '  COMPACT_AT_TOKENS: "22000"\n  TOOL_RESULT_CHARS: "16000"\n  MAX_OUTPUT_TOKENS: "4096"\n'
+          elif os.environ.get("MULTI_KEY") == "true":
               # free-tier AI Studio caps input at 16k tokens/min per key: keep every call well under it
               s += '  COMPACT_AT_TOKENS: "9000"\n  TOOL_RESULT_CHARS: "12000"\n  INDEX_CHARS: "8000"\n  MAX_OUTPUT_TOKENS: "4096"\n'
           p.write_text(s)
